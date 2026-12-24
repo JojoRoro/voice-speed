@@ -176,7 +176,7 @@ class Window(Adw.ApplicationWindow):
             self.stack.set_visible_child(self.picture)
             if self.scope == "proof":
                 self.state.set_label("Waiting for a point")
-                self.info.set_label("Only the fullscreen test pad can receive the test sequence.")
+                self.info.set_label("The test targets a fullscreen pad. Stop if focus changes.")
                 self.pad = Pad(self, self.size, self.trigger, self.send, self.stop)
             else:
                 self.state.set_label("Viewing only")
