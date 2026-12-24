@@ -12,6 +12,7 @@ try:
     gi.require_version("Gtk", "4.0")
     from gi.repository import Adw, Gdk, GLib, Gtk
     import address
+    import reasoning
     import settings_ui
     from store import Choice, LIMITS, Provider, Settings, Store
 except (ImportError, ValueError) as error:
@@ -23,6 +24,7 @@ class FakeModelInfo:
     id: str
     name: str
     images: object  # True, False or None
+    levels: tuple = ()
 
 
 @dataclass
@@ -133,16 +135,16 @@ class SettingsLogicTests(unittest.TestCase):
     def test_choice_subtitle_and_move_up(self):
         local = Provider(name="LM Studio", url="http://localhost:1234/v1", id="loc")
         remote = Provider(name="OpenRouter", url="https://openrouter.ai/api/v1", id="rem")
-        c0 = Choice("loc", "qwen2.5-vl", thinking=False)
-        c1 = Choice("rem", "anthropic/claude-sonnet", thinking=True)
+        c0 = Choice("loc", "qwen2.5-vl")
+        c1 = Choice("rem", "anthropic/claude-sonnet", "low")
 
         self.assertEqual(
-            settings_ui.choice_subtitle(0, local, c0),
+            settings_ui.choice_subtitle(0, local, c0, "actor"),
             "Preferred · LM Studio (this computer)",
         )
         self.assertEqual(
-            settings_ui.choice_subtitle(1, remote, c1),
-            "Backup 1 · OpenRouter (the internet) · Thinking on",
+            settings_ui.choice_subtitle(1, remote, c1, "actor"),
+            "Backup 1 · OpenRouter (the internet) · Low reasoning",
         )
 
         settings = Settings(providers=[local, remote])
@@ -393,6 +395,74 @@ class SettingsDialogWidgetTests(unittest.TestCase):
         self._pump(120)
         self.assertFalse(dialog._scope.alive)
         self.assertEqual(dialog._subpage_scopes, [])
+
+    def _reasoning_page(self, models, provider="https://openrouter.ai/api/v1", choice=None):
+        self.store.settings.providers = [Provider("Server", provider, "p1")]
+        if choice:
+            self.store.settings.roles["actor"] = [Choice("p1", "first"), choice]
+        self.client.models = [FakeModelInfo(name, name, True, levels) for name, levels in models.items()]
+        dialog = settings_ui.SettingsDialog(self.store, self.client, lambda: None)
+        self.addCleanup(dialog._on_closed)
+        page = dialog._open_add_model("actor", editing=choice)
+        return page, page._reasoning_row
+
+    def test_reasoning_slider_offers_what_the_model_allows(self):
+        page, row = self._reasoning_page({
+            "optional": ("none", "low", "high"), "mandatory": ("minimal", "medium", "max"),
+            "switch": ("none", "on"), "always": ("default",), "never": (),
+        })
+        self.assertEqual(row.level, "lowest")  # the list has not arrived
+        self._pump()
+
+        def state(model):
+            page._model_entry.set_text(model)
+            return (row.level, row._value.get_label(), row._scale.get_sensitive(),
+                    row._scale.get_adjustment().get_upper(), "cannot switch" in row._note.get_label())
+
+        self.assertEqual(state("optional"), ("none", "Off", True, 2, False))
+        self.assertEqual(state("mandatory"), ("minimal", "Minimal", True, 2, True))
+        self.assertEqual(state("switch"), ("none", "Off", True, 1, False))
+        self.assertEqual(state("always"), ("default", "Always on", False, 1, False))
+        self.assertEqual(state("never"), ("default", "Not available", False, 1, False))
+        self.assertEqual(state("typed"), ("lowest", "Lowest available", True, 6, False))
+
+        # A chosen level stays as close as the next model allows. Keys and dragging only reach real levels.
+        state("optional")
+        row._scale.emit("change-value", Gtk.ScrollType.JUMP, 1.8)
+        self.assertEqual(row.level, "high")
+        self.assertEqual(state("mandatory")[0], "medium")
+        self.assertEqual(state("optional")[0], "high")
+        self.assertEqual(state("switch")[0], "on")
+        row._scale.emit("move-slider", Gtk.ScrollType.STEP_BACKWARD)
+        self.assertEqual(state("mandatory")[0], "minimal")
+
+        page._model_entry.set_text("optional")
+        row._scale.set_value(1)
+        page._add_btn.emit("clicked")
+        self.assertEqual(self.store.settings.roles["actor"], [Choice("p1", "optional", "low")])
+
+    def test_other_servers_decide_unless_told(self):
+        page, row = self._reasoning_page({"local": reasoning.unknown(False)}, "http://localhost:1234/v1")
+        self._pump()
+        page._model_entry.set_text("local")
+        self.assertEqual((row.level, row._value.get_label()), ("default", "Server default"))
+        self.assertEqual(row._scale.get_adjustment().get_upper(), len(reasoning.EFFORTS))
+
+    def test_change_the_level_of_a_chosen_model(self):
+        page, row = self._reasoning_page({"seer": ("low", "medium", "high")}, choice=Choice("p1", "seer", "high"))
+        self._pump()
+        self.assertEqual((page._model_entry.get_text(), row.level), ("seer", "high"))
+        row._scale.set_value(0)
+        page._add_btn.emit("clicked")
+        self.assertEqual(self.store.settings.roles["actor"], [Choice("p1", "first"), Choice("p1", "seer", "low")])
+        self.assertEqual(Store(self.store.path, self.vault).settings, self.store.settings)
+
+    def test_an_older_choice_moves_to_a_level_the_model_has(self):
+        for saved, expected in (("lowest", "low"), ("default", "medium"), ("none", "low"), ("max", "high")):
+            with self.subTest(saved=saved):
+                _page, row = self._reasoning_page({"seer": ("low", "medium", "high")}, choice=Choice("p1", "seer", saved))
+                self._pump(40)
+                self.assertEqual(row.level, expected)
 
 
 if __name__ == "__main__":

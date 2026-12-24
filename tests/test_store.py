@@ -66,7 +66,7 @@ class StoreTests(unittest.TestCase):
     def test_round_trip_without_the_key(self):
         provider = Provider("Home", "http://localhost:1234/v1")
         self.store.settings.providers.append(provider)
-        self.store.settings.roles["actor"] = [Choice(provider.id, "seer", True)]
+        self.store.settings.roles["actor"] = [Choice(provider.id, "seer", "minimal")]
         self.run_(self.store.set_key(provider, " sk-example "))
         self.store.save()
         with open(self.path, encoding="utf-8") as file:
@@ -83,13 +83,34 @@ class StoreTests(unittest.TestCase):
         for text in ("", "[]", "{", json.dumps({**good, "mode": "never ask"}), json.dumps({**good, "whole_screen": 1}),
                      json.dumps({**good, "max_steps": 0}), json.dumps({**good, "max_steps": "9"}), json.dumps({**good, "new": 1}),
                      json.dumps({**good, "roles": {}}), json.dumps({**good, "providers": [{"name": "a", "url": "x", "id": "1"}]}),
-                     json.dumps({**good, "roles": {**good["roles"], "actor": [{"provider": "gone", "model": "a"}]}})):
+                     json.dumps({**good, "roles": {**good["roles"], "actor": [{"provider": "gone", "model": "a"}]}}),
+                     *(json.dumps({**good, "providers": [{"name": "a", "url": "https://example.org", "id": "1"}], "roles": {
+                         **good["roles"], "actor": [{"provider": "1", "model": "a", "reasoning": level}]}})
+                       for level in ("some", None, [], True))):
             with self.subTest(text=text[:60]):
                 with open(self.path, "w", encoding="utf-8") as file:
                     file.write(text)
                 store = Store(self.path, self.vault)
                 self.assertTrue(store.problem)
                 self.assertEqual(store.settings.mode, "supervised")
+
+    def test_files_from_before_the_reasoning_levels(self):
+        provider = Provider("Home", "http://localhost:1234/v1")
+        self.store.settings.providers.append(provider)
+        self.store.settings.max_steps = 7
+        self.store.save()
+        with open(self.path, encoding="utf-8") as file:
+            old = json.load(file)
+        old["roles"]["actor"] = [{"provider": provider.id, "model": "a", "thinking": False},
+                                 {"provider": provider.id, "model": "b", "thinking": True}]
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump(old, file)
+        store = Store(self.path, self.vault)
+        self.assertIsNone(store.problem)
+        self.assertEqual(store.settings.max_steps, 7)
+        self.assertEqual(store.settings.roles["actor"], [Choice(provider.id, "a", "lowest"), Choice(provider.id, "b", "default")])
+        store.save()
+        self.assertEqual(Store(self.path, self.vault).settings, store.settings)
 
     def test_a_new_address_loses_the_key(self):
         provider = Provider("A", "https://example.org/v1")

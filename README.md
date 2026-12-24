@@ -27,7 +27,7 @@ flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 
 ## First steps
 
-1. **Add a model.** Open Settings and add a provider: OpenRouter, LM Studio or any server with an OpenAI-compatible address. Then pick a main model that understands pictures and press **Test**.
+1. **Add a model.** Open Settings and add a provider: OpenRouter, LM Studio or any server with an OpenAI-compatible address. Then pick a main model that understands pictures and press **Test**. The reasoning slider starts at the lowest level the model allows, which is off for many models. Higher levels are slower and cost more.
 2. **Look only.** Choose **One window, look only**, ask something about a window and press Start. Your desktop asks for the shortcuts and which window to share.
 3. **Let it act.** Turn on **Whole-screen control** in Settings under Control, and set the approval mode to **Ask before every action** for your first session. Close private windows, then choose **Whole screen, can act**.
 

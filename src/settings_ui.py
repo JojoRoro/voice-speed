@@ -9,6 +9,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gio, GObject, Gtk, Pango
 
 import address
+import reasoning
 from store import Choice, LIMITS, Provider, ROLES
 import tasks
 
@@ -66,12 +67,13 @@ def provider_removal_text(settings, provider):
     return heading, f"This removes {provider.name} and any saved key. {jobs}"
 
 
-def choice_subtitle(index, provider, choice):
-    """Subtitle showing preferred/backup order, provider name and location."""
+def choice_subtitle(index, provider, choice, role):
+    """Subtitle showing preferred/backup order, provider name, location and reasoning level."""
     rank = "Preferred" if index == 0 else f"Backup {index}"
     parts = [rank, f"{provider.name} ({provider.address.where})"]
-    if choice.thinking:
-        parts.append("Thinking on")
+    level = reasoning.summary(choice.reasoning, provider.openrouter)
+    if level and ROLE_INFO[role][2]:
+        parts.append(level)
     return " · ".join(parts)
 
 
@@ -262,6 +264,80 @@ class _TaskScope:
         for task in list(self._tasks):
             task.cancel()
         self._tasks.clear()
+
+
+class _ReasoningRow(Adw.PreferencesRow):
+    """A slider with only the levels that the chosen model accepts."""
+
+    def __init__(self, level="lowest"):
+        super().__init__(title="Reasoning", activatable=False, focusable=False)
+        self._wanted = level  # kept while another model is picked
+        self._levels = ()
+        self._value = Gtk.Label(xalign=1)
+        self._note = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label"])
+        self._scale = Gtk.Scale(
+            adjustment=Gtk.Adjustment(step_increment=1, page_increment=1),
+            draw_value=False,
+            round_digits=0,
+        )
+        _label_widget(self._scale, "Reasoning")
+        self._scale.connect("value-changed", self._on_moved)
+
+        top = Gtk.Box(spacing=12)
+        top.append(Gtk.Label(label="Reasoning", xalign=0, hexpand=True))
+        top.append(self._value)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=2,
+            margin_start=12,
+            margin_end=12,
+            margin_top=8,
+            margin_bottom=8,
+        )
+        for widget in (top, self._scale, self._note):
+            box.append(widget)
+        self.set_child(box)
+
+    @property
+    def level(self):
+        """The level to save for the model whose levels are shown."""
+        return self._levels[self._position()] if self._levels else "default"
+
+    def offer(self, levels):
+        """Show the levels of another model and move to the closest one."""
+        if len(levels) < 2:
+            self._wanted = "lowest"
+        if levels != self._levels:
+            wanted, self._levels = self._wanted, levels
+            self._scale.clear_marks()
+            self._scale.set_range(0, max(1, len(levels) - 1))
+            for position in range(len(levels) if len(levels) > 1 else 0):
+                self._scale.add_mark(position, Gtk.PositionType.BOTTOM, None)
+            self._scale.set_value(reasoning.nearest(levels, wanted))
+            self._wanted = wanted  # moving the slider from here is not the user's choice
+        self._scale.set_sensitive(len(levels) > 1)
+        self._show()
+
+    def _position(self):
+        return min(round(self._scale.get_value()), len(self._levels) - 1)
+
+    def _on_moved(self, _scale):
+        if self._levels:
+            self._wanted = self.level if self._position() else "lowest"
+        self._show()
+
+    def _show(self):
+        if not self._levels:
+            text, note = "Not available", "This model does not reason before it answers."
+        elif len(self._levels) == 1:
+            text, note = "Always on", "This model decides for itself how much it reasons."
+        else:
+            text, note = reasoning.LABELS[self.level], "More is slower and costs more."
+            if self._levels[0] not in ("none", "default", "lowest"):
+                note = "This model cannot switch reasoning off. " + note
+        self._value.set_label(text)
+        self._note.set_label(note)
+        self._scale.update_property([Gtk.AccessibleProperty.VALUE_TEXT], [text])
 
 
 class _ModelItem(GObject.Object):
@@ -540,11 +616,20 @@ class SettingsDialog(Adw.PreferencesDialog):
             provider = self.store.provider(choice.provider)
             row = Adw.ActionRow(
                 title=choice.model,
-                subtitle=choice_subtitle(index, provider, choice),
+                subtitle=choice_subtitle(index, provider, choice, role),
                 use_markup=False,
             )
 
             actions = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+            edit_btn = Gtk.Button(
+                icon_name="document-edit-symbolic",
+                tooltip_text=f"Change {choice.model}",
+                css_classes=["flat"],
+            )
+            _label_widget(edit_btn, f"Change {choice.model} in {role_title}")
+            edit_btn.connect("clicked", lambda *_, r=role, c=choice: self._open_add_model(r, editing=c))
+            actions.append(edit_btn)
+
             if index > 0:
                 up_btn = Gtk.Button(
                     icon_name="go-up-symbolic",
@@ -924,7 +1009,8 @@ class SettingsDialog(Adw.PreferencesDialog):
 
     # ── Add model subpage ───────────────────────────────────────────────────
 
-    def _open_add_model(self, role):
+    def _open_add_model(self, role, editing=None):
+        """Pick a model and its reasoning level, or change those of an existing choice."""
         providers = list(self.store.settings.providers)
         if not providers:
             self._open_add_provider_choices()
@@ -932,11 +1018,14 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         scope = _TaskScope()
         role_title, _, visual = ROLE_INFO[role]
-        page = Adw.NavigationPage(title=f"Add {role_title.lower()}", tag=f"add-model-{role}")
+        verb = "Change" if editing else "Add"
+        page = Adw.NavigationPage(title=f"{verb} {role_title.lower()}", tag=f"add-model-{role}")
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
-        add_btn = Gtk.Button(label="Add", css_classes=["suggested-action"], sensitive=False)
-        _label_widget(add_btn, f"Add model to {role_title}")
+        add_btn = Gtk.Button(
+            label="Save" if editing else "Add", css_classes=["suggested-action"], sensitive=False
+        )
+        _label_widget(add_btn, f"Save model for {role_title}" if editing else f"Add model to {role_title}")
         header.pack_end(add_btn)
         toolbar.add_top_bar(header)
 
@@ -949,11 +1038,13 @@ class SettingsDialog(Adw.PreferencesDialog):
             margin_bottom=12,
         )
 
-        # Top controls: provider, manual model entry, allow thinking
+        # Top controls: provider, manual model entry, reasoning level
         top_group = Adw.PreferencesGroup()
         provider_names = Gtk.StringList.new([p.name for p in providers])
         provider_row = Adw.ComboRow(title="Provider", model=provider_names, use_markup=False)
         _label_widget(provider_row, "Choose provider")
+        if editing:
+            provider_row.set_selected([p.id for p in providers].index(editing.provider))
         refresh_btn = Gtk.Button(
             icon_name="view-refresh-symbolic",
             tooltip_text="Reload model list",
@@ -965,18 +1056,15 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         model_entry = Adw.EntryRow(title="Model ID", use_markup=False)
         _label_widget(model_entry, "Model ID")
+        if editing:
+            model_entry.set_text(editing.model)
 
-        thinking_row = Adw.SwitchRow(
-            title="Allow thinking",
-            subtitle="Slower and costs more",
-            active=False,
-            use_markup=False,
-        )
-        _label_widget(thinking_row, "Allow thinking")
+        reasoning_row = _ReasoningRow(editing.reasoning if editing else "lowest")
 
         top_group.add(provider_row)
         top_group.add(model_entry)
-        top_group.add(thinking_row)
+        if visual:
+            top_group.add(reasoning_row)
         outer.append(top_group)
 
         # Inline warning if user picks a model known to lack image support for a visual role
@@ -1110,7 +1198,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         def update_add_state(*_):
             chosen = model_entry.get_text().strip()
             add_btn.set_sensitive(bool(chosen))
-            info = state["by_id"].get(chosen)
+            info = reasoning.find(state["by_id"], chosen)
+            unknown = reasoning.unknown(providers[provider_row.get_selected()].openrouter)
+            reasoning_row.offer(info.levels if info else unknown)
             no_image_warn.set_visible(bool(visual and info and info.images is False))
 
         def on_selection_changed(*_):
@@ -1140,8 +1230,9 @@ class SettingsDialog(Adw.PreferencesDialog):
             seq = state["load_seq"]
 
             list_store.remove_all()
-            state["by_id"].clear()
+            state["by_id"] = {}
             update_count()
+            update_add_state()
             spinner.set_visible(True)
             status_label.set_css_classes(["caption", "dim-label"])
             status_label.set_label(f"Loading models from {provider.name}…")
@@ -1195,9 +1286,11 @@ class SettingsDialog(Adw.PreferencesDialog):
             choice = Choice(
                 provider=provider.id,
                 model=model_id,
-                thinking=thinking_row.get_active(),
+                reasoning=reasoning_row.level if visual else "default",
             )
-            self.store.settings.roles[role].append(choice)
+            choices = self.store.settings.roles[role]
+            place = next((i for i, c in enumerate(choices) if c is editing), len(choices))
+            choices[place:place + 1] = [choice]
             self._commit()
             self.refresh_models_page()
             self.pop_subpage()
@@ -1217,7 +1310,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         page._list_view = list_view
         page._filter_model = filter_model
         page._model_entry = model_entry
-        page._thinking_row = thinking_row
+        page._reasoning_row = reasoning_row
         page._hide_check = hide_check
         page._add_btn = add_btn
 

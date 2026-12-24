@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 import unittest
@@ -15,6 +16,7 @@ except (ImportError, ValueError) as error:
     raise unittest.SkipTest(f"Run model tests in the GNOME runtime: {error}") from error
 
 import address
+from reasoning import EFFORTS
 from store import Choice, Provider, Settings, Store
 
 
@@ -138,17 +140,64 @@ class ModelTests(unittest.TestCase):
 
     def test_router(self):
         self.one.responses.extend([event("ok", "stop") + b'data: {"choices":[],"usage":{"cost":0.025}}\n' + DONE, OK])
-        with patch.object(models, "_openrouter", return_value=True), patch.object(address, "_where", return_value=address.PRIVATE):
+        self.preferred.reasoning = "none"
+        with self.router():
             reply = self.ask()
-            self.preferred.thinking = True
+            self.preferred.reasoning = "default"
             self.assertIsNone(self.ask().cost)
         self.assertEqual(reply.cost, .025)
         body = json.loads(self.one.calls[0][2])
         self.assertEqual(body["usage"], {"include": True})
         self.assertEqual(body["reasoning"], {"enabled": False})
         self.assertNotIn("reasoning", json.loads(self.one.calls[1][2]))
-        self.assertFalse(models._openrouter(Provider("fake", "https://openrouter.ai.example")))
-        self.assertTrue(models._openrouter(Provider("real", "https://openrouter.ai/api/v1")))
+        self.assertFalse(Provider("fake", "https://openrouter.ai.example").openrouter)
+        self.assertTrue(Provider("real", "https://openrouter.ai/api/v1").openrouter)
+
+    @contextmanager
+    def router(self):
+        """The first server acts as OpenRouter."""
+        with (patch.object(Provider, "openrouter", True),
+              patch.object(address, "_where", return_value=address.PRIVATE)):
+            yield
+
+    def sent(self):
+        return [json.loads(body) for path, _, body in self.one.calls if path.endswith("/chat/completions")]
+
+    def test_lowest_level_of_each_model(self):
+        """A model that cannot switch reasoning off gets its lowest level, looked up once."""
+        self.one.responses.extend([{"data": [
+            {"id": "model", "reasoning": {"mandatory": True, "supported_efforts": ["high", "medium", "low"]}},
+            {"id": "off", "reasoning": {"mandatory": False, "supported_efforts": ["high", "none"]}},
+            {"id": "always", "reasoning": {"mandatory": True}},
+            {"id": "never", "supported_parameters": ["temperature"]},
+        ]}, *[OK] * 6])
+        expected = {"model": {"effort": "low"}, "model:nitro": {"effort": "low"}, "off": {"enabled": False},
+                    "always": None, "never": None, "unlisted": None}
+        with self.router():
+            for name in expected:
+                self.preferred.model = name
+                self.assertEqual(self.ask().text, "hello")
+        self.assertEqual({body["model"]: body.get("reasoning") for body in self.sent()}, expected)
+        self.assertEqual([path for path, *_ in self.one.calls].count("/v1/models"), 1)
+
+    def test_without_the_model_list(self):
+        self.one.responses.extend([(404, {}), OK])
+        with self.router():
+            self.assertEqual(self.ask().text, "hello")
+        self.assertNotIn("reasoning", self.sent()[0])
+
+    def test_chosen_level(self):
+        self.one.responses.extend([OK] * 3)
+        with self.router():
+            self.preferred.reasoning = "xhigh"
+            self.ask()
+        self.preferred.reasoning = "low"
+        self.ask()
+        self.preferred.reasoning = "lowest"
+        self.ask()
+        self.assertEqual([(b.get("reasoning"), b.get("reasoning_effort")) for b in self.sent()],
+                         [({"effort": "xhigh"}, None), (None, "low"), (None, None)])
+        self.assertEqual(len(self.one.calls), 3)
 
     def test_models_and_key_scope(self):
         self.one.responses.extend([LIST, LIST, LIST])
@@ -156,12 +205,12 @@ class ModelTests(unittest.TestCase):
             {"id": "z", "name": "Zoo", "architecture": {"input_modalities": ["text"]}},
             {"id": "a", "name": "abc", "architecture": {"input_modalities": ["text", "image"]}},
         ]})
-        self.assertEqual(self.run_async(self.client.list_models(self.a)), [ModelInfo("model", "model", None)])
+        self.assertEqual(self.run_async(self.client.list_models(self.a)), [ModelInfo("model", "model", None, ("default", *EFFORTS))])
         self.run_async(self.client.list_models(self.a, key="override"))
         self.run_async(self.client.list_models(Provider("Other", self.one.url)))
         self.a.url = self.two.url
         result = self.run_async(self.client.list_models(self.a))
-        self.assertEqual(result, [ModelInfo("a", "abc", True), ModelInfo("z", "Zoo", False)])
+        self.assertEqual([(m.id, m.name, m.images) for m in result], [("a", "abc", True), ("z", "Zoo", False)])
         self.assertEqual([h["Authorization"] for _, h, _ in self.one.calls],
                          ["Bearer sample-secret", "Bearer override", None])
         self.assertIsNone(self.two.calls[0][1]["Authorization"])
@@ -465,7 +514,7 @@ class ModelTests(unittest.TestCase):
         with patch.object(models.secrets, "choice", side_effect=lambda seq: seq[0]):
             checks = self.checks(LIST, event('{"x":180,"y":180}') + DONE)
         self.assertEqual(list(checks), ["Connection", "Key", "Model", "Understands pictures",
-                                       "Streaming", "Thinking off", "Time to first token"])
+                                       "Streaming", "Reasoning", "Time to first token"])
         self.assertTrue(all(check.ok for check in checks.values()))
         content = json.loads(self.one.calls[1][2])["messages"][0]["content"]
         url = content[1]["image_url"]["url"]
@@ -475,7 +524,7 @@ class ModelTests(unittest.TestCase):
         checks = self.checks(LIST, {"choices": [{"message": {"content": '<think>x</think>{"x":0,"y":0}'}}]})
         self.assertFalse(checks["Understands pictures"].ok)
         self.assertIn("miss", checks["Understands pictures"].detail)
-        self.assertFalse(checks["Thinking off"].ok)
+        self.assertIn("reasoned before", checks["Reasoning"].detail)
         self.assertFalse(checks["Streaming"].ok)
 
     def test_text_only(self):
@@ -484,10 +533,18 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(self.one.calls), 1)
 
     def test_unknown_image_support(self):
-        self.preferred.thinking = True
         checks = self.checks(LIST, event("I cannot see images") + DONE)
         self.assertFalse(checks["Understands pictures"].ok)
-        self.assertIsNone(checks["Thinking off"].ok)
+
+    def test_reasoning_check(self):
+        self.preferred.reasoning = "none"
+        checks = self.checks(LIST, event(reasoning="hm") + event('{"x":1,"y":1}') + DONE)
+        self.assertFalse(checks["Reasoning off"].ok)
+        checks = self.checks(LIST, event('{"x":1,"y":1}') + DONE)
+        self.assertTrue(checks["Reasoning off"].ok)
+        checks = self.checks(LIST, (400, {"error": {"message": "Reasoning is mandatory for this model."}}))
+        self.assertFalse(checks["Reasoning"].ok)
+        self.assertNotIn("Understands pictures", checks)
 
     def test_bad_transcription_check(self):
         checks = self.checks({"text": 5}, role="speech")

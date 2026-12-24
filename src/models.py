@@ -10,7 +10,6 @@ import json
 import math
 import secrets
 import time
-from urllib.parse import urlsplit
 import wave
 
 import gi
@@ -20,6 +19,7 @@ from gi.repository import Gdk, Gio, GLib, Soup
 
 import actions
 import address
+import reasoning
 from store import Choice, Provider
 
 LIST_HEADERS, FIRST_TOKEN, OVERALL, BETWEEN = 15, 90, 180, 30
@@ -50,6 +50,7 @@ class ModelInfo:
     id: str
     name: str
     images: bool | None
+    levels: tuple  # of reasoning, lowest first
 
 
 @dataclass
@@ -64,10 +65,6 @@ def _destination(provider):
         return address.parse(provider.url)
     except ValueError as error:
         raise ModelError(str(error)) from None
-
-
-def _openrouter(provider):
-    return urlsplit(provider.url).hostname == "openrouter.ai"
 
 
 def _invalid():
@@ -251,6 +248,7 @@ class Client:
         self.clock = clock
         self.session = Soup.Session(user_agent="voice-speed")
         self.cooldown = {}
+        self.described = {}  # provider address -> {model ID: ModelInfo}, from the last list
 
     def close(self):
         self.session.abort()
@@ -331,15 +329,27 @@ class Client:
             name = _string(entry.get("name") or model)
             modes = _object(entry.get("architecture") or {}).get("input_modalities")
             images = "image" in modes if isinstance(modes, list) else None
-            result.append(ModelInfo(model, name, images))
+            levels = reasoning.offered(entry) if provider.openrouter else reasoning.unknown(False)
+            result.append(ModelInfo(model, name, images, levels))
+        self.described[provider.url] = {info.id: info for info in result}
         return sorted(result, key=lambda item: item.name.casefold())
 
-    async def _chat(self, provider, choice, messages, backup=False, accepted=None, still=lambda: True):
-        body = dict(model=choice.model, messages=messages, stream=True)
-        if _openrouter(provider):
+    async def _level(self, provider, choice):
+        """The reasoning level to ask for. Some models refuse to work with reasoning off."""
+        if choice.reasoning != "lowest" or not provider.openrouter:
+            return choice.reasoning
+        try:
+            if provider.url not in self.described:
+                await self.list_models(provider)
+        except ModelError:
+            return "default"  # always accepted
+        info = reasoning.find(self.described[provider.url], choice.model)
+        return info.levels[0] if info and info.levels else "default"
+
+    async def _chat(self, provider, choice, level, messages, backup=False, accepted=None, still=lambda: True):
+        body = dict(model=choice.model, messages=messages, stream=True, **reasoning.request(level, provider.openrouter))
+        if provider.openrouter:
             body["usage"] = {"include": True}
-            if not choice.thinking:
-                body["reasoning"] = {"enabled": False}
         async with self._request(provider, "/chat/completions", body, still=still) as response:
             if accepted:
                 accepted()
@@ -365,10 +375,11 @@ class Client:
 
     async def ask(self, role, build):
         async def attempt(provider, choice, backup, still):
+            level = await self._level(provider, choice)
             messages = build()
             if inspect.isawaitable(messages):
                 messages = await messages
-            reply, _ = await self._chat(provider, choice, messages, backup, still=still)
+            reply, _ = await self._chat(provider, choice, level, messages, backup, still=still)
             return reply
         return await self._try_choices(role, attempt)
 
@@ -472,7 +483,8 @@ class Client:
                     report(Check("Understands pictures", False, "This model accepts text only."))
                     return
                 messages, x, y = _picture()
-                reply, streaming = await self._chat(provider, choice, messages, accepted=accepted)
+                level = await self._level(provider, choice)
+                reply, streaming = await self._chat(provider, choice, level, messages, accepted=accepted)
         except ModelError as error:
             if not connected and (error.status is None or 300 <= error.status < 400):
                 report(Check("Connection", False, str(error)))
@@ -486,7 +498,7 @@ class Client:
             label = "Transcription" if speech else "Model"
             if info and error.status in (400, 415, 422):
                 report(Check("Model", True, "The server lists this model."))
-                label = "Understands pictures"
+                label = "Reasoning" if "reasoning" in str(error).casefold() else "Understands pictures"
             report(Check(label, False, str(error)))
             return
 
@@ -504,11 +516,12 @@ class Client:
                          "It sees pictures but points inaccurately. Clicks may miss."))
         report(Check("Streaming", streaming, "The reply came in parts." if streaming else
                      "The server sent the whole answer at once."))
-        if choice.thinking:
-            report(Check("Thinking off", None, "Thinking was allowed."))
+        if level == "none":
+            report(Check("Reasoning off", not reply.reasoned, "The model still reasoned." if reply.reasoned else
+                         "No reasoning was reported."))
         else:
-            report(Check("Thinking off", not reply.reasoned, "Thinking was still on." if reply.reasoned else
-                         "No thinking was reported."))
+            report(Check("Reasoning", True, "The model reasoned before it answered." if reply.reasoned else
+                         "No reasoning was reported."))
         report(Check("Time to first token", True, f"{reply.first_token:.2f} seconds."))
 
 

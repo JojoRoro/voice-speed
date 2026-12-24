@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+from urllib.parse import urlsplit
 
 import address
+import reasoning
 
 ROLES = ("actor", "planner", "judge", "speech")
 MODES = ("supervised", "step", "look")
@@ -25,12 +27,16 @@ class Provider:
     def address(self):
         return address.parse(self.url)
 
+    @property
+    def openrouter(self):
+        return urlsplit(self.url).hostname == "openrouter.ai"
+
 
 @dataclass
 class Choice:
     provider: str  # Provider.id
     model: str
-    thinking: bool = False
+    reasoning: str = "lowest"  # one of reasoning.LABELS
 
 
 @dataclass
@@ -50,6 +56,16 @@ class Settings:
     disclosed: list = field(default_factory=list)
 
 
+def _choice(raw):
+    if "thinking" in raw:  # saved before there were levels
+        raw = {**raw, "reasoning": "default" if raw["thinking"] else "lowest"}
+        del raw["thinking"]
+    choice = Choice(**raw)
+    if choice.reasoning not in reasoning.LABELS:
+        raise ValueError("unknown reasoning level")
+    return choice
+
+
 def load(text):
     """Read saved settings. Anything unexpected raises, so nothing is half applied."""
     raw = json.loads(text)
@@ -60,7 +76,7 @@ def load(text):
     known = {p.id for p in result.providers}
     if set(result.roles) != set(ROLES) or set(result.remote_backup) != set(ROLES):
         raise ValueError("unknown roles")
-    result.roles = {role: [Choice(**c) for c in choices] for role, choices in result.roles.items()}
+    result.roles = {role: [_choice(c) for c in choices] for role, choices in result.roles.items()}
     if any(c.provider not in known for choices in result.roles.values() for c in choices):
         raise ValueError("model without a provider")
     if result.mode not in MODES or type(result.whole_screen) is not bool:
