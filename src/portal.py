@@ -1,7 +1,7 @@
-"""Desktop portal client: one global stop shortcut and one screen share.
+"""Desktop portal client: global shortcuts, one screen share and its input permission.
 
-Everything is asynchronous on the GLib main loop. This file never sends input;
-it only exposes the session that the user granted.
+Everything is asynchronous on the GLib main loop. Only hands.py decides what input to send;
+send_input() below passes it on while the user's session is open.
 """
 
 import secrets
@@ -17,17 +17,20 @@ INHIBIT = "org.freedesktop.portal.Inhibit"
 REQUEST = "org.freedesktop.portal.Request"
 SESSION = "org.freedesktop.portal.Session"
 
-STOP_ID = "stop"
-PREFERRED_TRIGGER = "LOGO+SHIFT+BackSpace"  # a suggestion; the user decides
+# Suggestions. The user decides, and may leave any of them empty.
+SHORTCUT_KEYS = {
+    "stop": ("Stop the agent", "LOGO+SHIFT+BackSpace"),
+    "allow": ("Allow the action shown", "LOGO+SHIFT+Return"),
+    "talk": ("Hold to talk", "LOGO+SHIFT+space"),
+}
 MONITOR, WINDOW = 1, 2
 KEYBOARD_AND_POINTER = 1 | 2
-CURSOR_EMBEDDED = 2
+POINTER_AS_DATA = 4  # its position comes with every movement, and it is not painted into the picture
 
 # scope: (interface that owns the session, required source type)
 SCOPES = {
     "window": (SCREENCAST, WINDOW),
-    "monitor": (SCREENCAST, MONITOR),
-    "proof": (REMOTE, MONITOR),
+    "screen": (REMOTE, MONITOR),
 }
 
 
@@ -38,13 +41,15 @@ class Portal:
     on_stop(reason): called at most once. Pending setup is already cancelled,
     but sessions stay open so the caller can release held input. The caller
     must then call close().
+    on_shortcut(name, pressed): "allow" or "talk" went down or up.
     """
 
-    def __init__(self, on_error, on_stop):
+    def __init__(self, on_error, on_stop, on_shortcut=lambda name, pressed: None):
         self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.input_session = None
         self._on_error = on_error
         self._on_stop = on_stop
+        self._on_shortcut = on_shortcut
         self._cancellable = Gio.Cancellable()
         self._halted = False
         self._closed = False
@@ -55,7 +60,7 @@ class Portal:
         self._share_session = None
         self._lock_session = None
         self._unlocked = False
-        self._trigger = None
+        self._triggers = None
         # A crashed portal cannot emit Session.Closed, so watch its bus name too.
         self._subscriptions.append(self.connection.signal_subscribe(
             "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
@@ -64,33 +69,32 @@ class Portal:
 
     # Public API
 
-    def bind_stop(self, ready):
-        """Bind the stop shortcut, then call ready(trigger_description)."""
+    def bind_shortcuts(self, ready):
+        """Register the shortcuts, then call ready({name: key description}).
+
+        A name is missing when it has no key. Without a stop key the caller must warn the user.
+        """
         if self._closed or self._shortcut_session:
-            raise RuntimeError("bind_stop can be used once, before close")
+            raise RuntimeError("bind_shortcuts can be used once, before close")
         self._subscribe(SHORTCUTS, "Activated", PATH, self._on_activated)
+        self._subscribe(SHORTCUTS, "Deactivated", PATH, self._on_deactivated)
         self._subscribe(SHORTCUTS, "ShortcutsChanged", PATH, self._on_shortcuts_changed)
 
         def created():
-            shortcut = (STOP_ID, {
-                "description": GLib.Variant("s", "Stop the agent"),
-                "preferred_trigger": GLib.Variant("s", PREFERRED_TRIGGER),
-            })
+            wanted = [(name, {"description": GLib.Variant("s", description),
+                              "preferred_trigger": GLib.Variant("s", keys)})
+                      for name, (description, keys) in SHORTCUT_KEYS.items()]
             self._request(SHORTCUTS, "BindShortcuts", "(oa(sa{sv})sa{sv})",
-                          (session, [shortcut], ""), {}, bound)
+                          (session, wanted, ""), {}, bound)
 
         def bound(results):
-            trigger = stop_trigger(results.get("shortcuts", []))
-            if not trigger:
-                self._fail("No key is assigned to the global stop shortcut")
-                return
-            self._trigger = trigger
-            ready(trigger)
+            self._triggers = triggers(results.get("shortcuts", []))
+            ready(self._triggers)
 
         session = self._shortcut_session = self._create_session(SHORTCUTS, created)
 
     def watch_lock(self, ready):
-        """Require positive evidence of an unlocked desktop before input."""
+        """Require positive evidence of an unlocked desktop before input. Stop when it locks."""
         token, path = self._new_path("session")
         self._lock_session = path
         self._sessions.add(path)
@@ -144,17 +148,13 @@ class Portal:
             raise RuntimeError("share can be used once, before close")
         interface, source_type = SCOPES[scope]
 
-        if scope == "proof" and not self._trigger:
-            self._fail("No stop shortcut. Input is disabled.")
-            return
-
-        if scope == "proof" and not self._unlocked:
+        if scope == "screen" and not self._unlocked:
             self._fail("Desktop lock status is unknown. Input is disabled.")
             return
 
         # For combined sessions persistence is set on SelectDevices only.
         def created():
-            if scope == "proof":
+            if scope == "screen":
                 self._request(REMOTE, "SelectDevices", "(oa{sv})", (session,),
                               {"types": GLib.Variant("u", KEYBOARD_AND_POINTER),
                                "persist_mode": GLib.Variant("u", 0)},
@@ -166,8 +166,8 @@ class Portal:
             self._request(SCREENCAST, "SelectSources", "(oa{sv})", (session,), {
                 "types": GLib.Variant("u", source_type),
                 "multiple": GLib.Variant("b", False),
-                "cursor_mode": GLib.Variant("u", CURSOR_EMBEDDED),
-                **({} if scope == "proof" else {"persist_mode": GLib.Variant("u", 0)}),
+                "cursor_mode": GLib.Variant("u", POINTER_AS_DATA),
+                **({} if scope == "screen" else {"persist_mode": GLib.Variant("u", 0)}),
             }, start)
 
         def start(_results):
@@ -182,13 +182,14 @@ class Portal:
             if properties.get("source_type") != source_type:
                 self._fail("The desktop shared a different kind of source than requested")
                 return
-            if scope == "proof" and results.get("devices") != KEYBOARD_AND_POINTER:
+            if scope == "screen" and results.get("devices") != KEYBOARD_AND_POINTER:
                 self._fail("Keyboard and pointer permission was not granted")
                 return
+            # The portal sometimes blocks itself for 25 seconds here, so wait longer than that.
             self.connection.call_with_unix_fd_list(
                 NAME, PATH, SCREENCAST, "OpenPipeWireRemote",
                 GLib.Variant("(oa{sv})", (session, {})), GLib.VariantType("(h)"),
-                Gio.DBusCallFlags.NONE, -1, None, self._cancellable,
+                Gio.DBusCallFlags.NONE, 60000, None, self._cancellable,
                 lambda bus, result: opened(bus, result, node_id, properties))
 
         def opened(connection, result, node_id, properties):
@@ -200,11 +201,29 @@ class Portal:
             except GLib.Error as error:
                 self._fail(f"Could not open the shared picture: {error.message}")
                 return
-            if scope == "proof":
+            if scope == "screen":
                 self.input_session = session
             ready(fd, node_id, properties)
 
         session = self._share_session = self._create_session(interface, created)
+
+    def send_input(self, node, method, signature, *values):
+        """Pass one input event on. Events keep their order. Refused without a session."""
+        session = self.input_session
+        if session is None:
+            return
+        if method == "NotifyPointerMotionAbsolute":
+            signature, values = "u" + signature, (node, *values)
+        self.connection.call(NAME, PATH, REMOTE, method,
+                             GLib.Variant(f"(oa{{sv}}{signature})", (session, {}, *values)), None,
+                             Gio.DBusCallFlags.NONE, 2000, None, self._input_sent, session)
+
+    def _input_sent(self, connection, result, session):
+        try:
+            connection.call_finish(result)
+        except GLib.Error:
+            if session == self.input_session:
+                self._stop("The desktop refused the input")
 
     def close(self):
         """Cancel pending requests and close all sessions. Safe to repeat."""
@@ -315,15 +334,24 @@ class Portal:
 
     def _on_activated(self, _connection, _sender, _path, _interface, _signal, parameters):
         session, shortcut, _timestamp, _options = parameters.unpack()
-        if session == self._shortcut_session and shortcut == STOP_ID:
-            self._stop("Stop shortcut pressed")
+        if session != self._shortcut_session or self._closed:
+            return
+        if shortcut == "stop":
+            self._stop("Stopped with the shortcut")
+        elif shortcut in SHORTCUT_KEYS:
+            self._on_shortcut(shortcut, True)
+
+    def _on_deactivated(self, _connection, _sender, _path, _interface, _signal, parameters):
+        session, shortcut, _timestamp, _options = parameters.unpack()
+        if session == self._shortcut_session and shortcut in SHORTCUT_KEYS and not self._closed:
+            self._on_shortcut(shortcut, False)
 
     def _on_shortcuts_changed(self, _connection, _sender, _path, _interface, _signal, parameters):
         session, shortcuts = parameters.unpack()
         # Before binding completes, the BindShortcuts response is what counts.
-        if session != self._shortcut_session or self._trigger is None:
+        if session != self._shortcut_session or self._triggers is None:
             return
-        if stop_trigger(shortcuts) != self._trigger:
+        if triggers(shortcuts).get("stop") != self._triggers.get("stop"):
             self._stop("The stop shortcut was changed or removed")
 
     def _on_session_closed(self, _connection, _sender, path, _interface, _signal, _parameters):
@@ -344,9 +372,7 @@ class Portal:
             self._stop("The desktop portal stopped")
 
 
-def stop_trigger(shortcuts):
-    """Return the stop shortcut's key description, or "" if it has none."""
-    for shortcut_id, properties in shortcuts:
-        if shortcut_id == STOP_ID:
-            return properties.get("trigger_description", "").strip()
-    return ""
+def triggers(shortcuts):
+    """Map shortcut names to their key descriptions, leaving out those without a key."""
+    found = {name: properties.get("trigger_description", "").strip() for name, properties in shortcuts}
+    return {name: keys for name, keys in found.items() if keys and name in SHORTCUT_KEYS}

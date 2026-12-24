@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 
 
+FINISH_ARGS = ["--share=network", "--socket=wayland", "--socket=pulseaudio"]
+CONTEXT = {"shared": {"network"}, "sockets": {"wayland", "pulseaudio"}}
+
+
 def unique_keys(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -15,8 +19,8 @@ def unique_keys(pairs):
 
 def check_manifest(text):
     manifest = json.loads(text, object_pairs_hook=unique_keys)
-    if not isinstance(manifest, dict) or manifest.get("finish-args") != ["--socket=wayland"]:
-        raise ValueError("finish-args must contain only --socket=wayland")
+    if not isinstance(manifest, dict) or manifest.get("finish-args") != FINISH_ARGS:
+        raise ValueError("finish-args must be exactly: " + " ".join(FINISH_ARGS))
     if "metadata" in manifest:
         raise ValueError("custom base metadata is not allowed")
 
@@ -34,8 +38,9 @@ def check_metadata(text):
     for section in metadata.sections():
         if section not in {"Application", "Context", "Build"} and not section.startswith("Extension "):
             raise ValueError(f"unexpected metadata section [{section}]")
-    if not metadata.has_section("Context") or dict(metadata["Context"]) != {"sockets": "wayland;"}:
-        raise ValueError("expected only sockets=wayland; in [Context]")
+    context = dict(metadata["Context"]) if metadata.has_section("Context") else {}
+    if {key: set(value.strip(";").split(";")) for key, value in context.items()} != CONTEXT:
+        raise ValueError("expected only network, Wayland and sound in [Context]")
 
 
 def main():

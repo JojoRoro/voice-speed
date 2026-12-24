@@ -1,0 +1,521 @@
+"""OpenAI-compatible chat and speech over the GTK main loop."""
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+import inspect
+import io
+import json
+import math
+import secrets
+import time
+from urllib.parse import urlsplit
+import wave
+
+import gi
+gi.require_version("Soup", "3.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Soup
+
+import actions
+import address
+from store import Choice, Provider
+
+LIST_HEADERS, FIRST_TOKEN, OVERALL, BETWEEN = 15, 90, 180, 30
+LINE, TEXT, OVERHEAD, MODELS = 65536, 32768, 1024 * 1024, 8 * 1024 * 1024
+
+
+class ModelError(Exception):
+    def __init__(self, message, retry=False, status=None):
+        super().__init__(message)
+        self.retry = retry
+        self.status = status
+
+
+@dataclass
+class Reply:
+    text: str
+    model: str
+    provider: Provider
+    choice: Choice
+    cost: float | None
+    first_token: float
+    reasoned: bool
+    backup: bool
+
+
+@dataclass
+class ModelInfo:
+    id: str
+    name: str
+    images: bool | None
+
+
+@dataclass
+class Check:
+    label: str
+    ok: bool | None
+    detail: str
+
+
+def _destination(provider):
+    try:
+        return address.parse(provider.url)
+    except ValueError as error:
+        raise ModelError(str(error)) from None
+
+
+def _openrouter(provider):
+    return urlsplit(provider.url).hostname == "openrouter.ai"
+
+
+def _invalid():
+    return ModelError("The server sent a reply I could not read.")
+
+
+def _limit(size, maximum):
+    if size > maximum:
+        raise ModelError("The server's reply was too large.")
+
+
+def _string(value):
+    if not isinstance(value, str) or "\0" in value:
+        raise _invalid()
+    try:
+        value.encode()
+    except UnicodeError:
+        raise _invalid() from None
+    return value
+
+
+def _object(value):
+    if not isinstance(value, dict):
+        raise _invalid()
+    return value
+
+
+def _json(data):
+    try:
+        return _object(json.loads(data.decode("utf-8")))
+    except (ValueError, RecursionError):
+        raise _invalid() from None
+
+
+def _server_error(data, key, status=None):
+    message = {
+        400: "The server could not accept this request.",
+        401: "The server did not accept the key.",
+        403: "The server denied access.",
+        404: "The server could not find this model or address.",
+        429: "The server is busy. Try again later.",
+    }.get(status, "The server reported an error.")
+    if status:
+        message += f" (HTTP {status})"
+    try:
+        detail = _string(_object(data.get("error")).get("message"))
+        if key:
+            detail = detail.replace(key, "[removed]")
+        message += " " + " ".join(detail.split())[:200]
+    except ModelError:
+        pass
+    return ModelError(message, status == 429 or 500 <= (status or 0) < 600, status)
+
+
+async def _chunks(stream, *, chat=False):
+    # The first chat chunk has its own, longer deadline.
+    timeout = None if chat else BETWEEN
+    while True:
+        async with asyncio.timeout(timeout):
+            chunk = await stream.read_bytes_async(16384, 0)
+        if not chunk.get_size():
+            break
+        yield chunk.get_data()
+        timeout = BETWEEN
+
+
+async def _body(stream, maximum):
+    data = bytearray()
+    async for chunk in _chunks(stream):
+        _limit(len(data) + len(chunk), maximum)
+        data.extend(chunk)
+    return _json(data)
+
+
+async def _lines(stream):
+    # read_line_async can allocate an unbounded buffer before it sees a newline.
+    pending = bytearray()
+    async for chunk in _chunks(stream, chat=True):
+        pending.extend(chunk)
+        lines = pending.split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            _limit(len(line), LINE)
+            yield line + b"\n"
+        _limit(len(pending), LINE)
+    if pending:
+        yield pending
+
+
+async def _events(stream, plain):
+    """Count even the comments and blank lines against the overhead limit."""
+    body = bytearray()
+    first = True
+    async for line in _lines(stream):
+        if first and line.strip():
+            plain = plain or line.lstrip().startswith(b"{")
+            first = False
+        if plain:
+            body.extend(line)
+            _limit(len(body), TEXT + OVERHEAD)
+        else:
+            payload = line[5:].strip() if line.startswith(b"data:") else None
+            yield payload, len(line), True
+    if plain:
+        yield body, len(body), False
+
+
+async def _read_chat(stream, key, first, elapsed, plain):
+    parts = []
+    size = wire = 0
+    reasoned = finished = False
+    cost = delay = None
+    async for payload, count, streaming in _events(stream, plain):
+        wire += count
+        if streaming and payload == b"[DONE]":
+            _limit(wire - size, OVERHEAD)
+            finished = True
+            break
+        if streaming and not payload:
+            _limit(wire - size, OVERHEAD)
+            continue
+        event = _json(payload)
+        if "error" in event:
+            raise _server_error(event, key)
+        usage = _object(event.get("usage") or {})
+        details = _object(usage.get("completion_tokens_details") or {})
+        tokens = details.get("reasoning_tokens")
+        if type(tokens) is int and tokens > 0:
+            reasoned = True
+        price = usage.get("cost")
+        if type(price) in (float, int) and 0 <= price < math.inf:
+            cost = float(price)
+        choices = event.get("choices", [])
+        if not isinstance(choices, list) or (not choices and not usage):
+            raise _invalid()
+        if choices:
+            item = _object(choices[0])
+            finish = item.get("finish_reason")
+            if finish == "content_filter":
+                raise ModelError("The model refused this request.")
+            if finish == "length":
+                raise ModelError("The reply was cut off because it reached the model's limit.")
+            if finish == "error":
+                raise _server_error(item, key)
+            if finish is not None:
+                finished = bool(_string(finish))
+            delta = item.get("delta" if streaming else "message")
+            delta = _object({} if delta is None and finish else delta)
+            if delta.get("refusal"):
+                raise ModelError("The model refused this request.")
+            thinking = delta.get("reasoning") or delta.get("reasoning_content")
+            if thinking:
+                reasoned = True
+            content = delta.get("content")
+            if content is not None:
+                size += len(_string(content).encode())
+                _limit(size, TEXT)
+                parts.append(content)
+            if delay is None and (content or thinking):
+                delay = elapsed()
+                first.reschedule(None)
+        _limit(wire - size, OVERHEAD)
+        if not streaming:
+            finished = True
+    if not finished:
+        raise ModelError("The connection ended before the reply was complete.", retry=True)
+    text = "".join(parts).strip()
+    if text.startswith("<think>"):
+        reasoned = True
+        text = text.partition("</think>")[2].strip()
+    if not text:
+        raise _invalid()
+    return text, cost, delay, reasoned, streaming
+
+
+class Client:
+    def __init__(self, store, on_active=lambda role, provider, model: None, clock=time.monotonic):
+        self.store = store
+        self.on_active = on_active
+        self.clock = clock
+        self.session = Soup.Session(user_agent="voice-speed")
+        self.cooldown = {}
+
+    def close(self):
+        self.session.abort()
+
+    @asynccontextmanager
+    async def _request(self, provider, path, body=None, key=None):
+        target = _destination(provider)
+        url = target.url + path
+        try:
+            if isinstance(body, Soup.Multipart):
+                msg = Soup.Message.new_from_multipart(url, body)
+            else:
+                msg = Soup.Message.new("GET" if body is None else "POST", url)
+        except (TypeError, ValueError):
+            # Soup is stricter about URL escapes than urllib.
+            raise ModelError("The server address is not valid.") from None
+        if isinstance(body, dict):
+            msg.set_request_body_from_bytes("application/json", GLib.Bytes.new(json.dumps(body).encode()))
+        # Check that Soup interpreted the key's destination the same way as the store.
+        uri = msg.get_uri()
+        host = uri.get_host().lower()
+        host = f"[{host}]" if ":" in host else host
+        if f"{uri.get_scheme()}://{host}:{uri.get_port()}" != target.origin:
+            raise ModelError("The server address is ambiguous.")
+        msg.add_flags(Soup.MessageFlags.NO_REDIRECT | Soup.MessageFlags.DO_NOT_USE_AUTH_CACHE)
+        if key is None:
+            key = await self.store.key(provider)
+        if key:
+            if not key.isascii() or not key.isprintable():
+                raise ModelError("The key contains invalid characters.")
+            msg.get_request_headers().replace("Authorization", "Bearer " + key)
+
+        try:
+            async with asyncio.timeout(OVERALL):
+                async with asyncio.timeout(LIST_HEADERS if body is None else FIRST_TOKEN) as first:
+                    start = self.clock()
+                    stream = await self.session.send_async(msg, 0)
+                    try:
+                        status = msg.get_status()
+                        if 300 <= status < 400:
+                            raise ModelError("The server tried to redirect this request. Check its address.", status=status)
+                        if not 200 <= status < 300:
+                            # A broken error body must never turn a wrong key into a retry.
+                            try:
+                                detail = await _body(stream, LINE)
+                            except (ModelError, GLib.Error):
+                                detail = {}
+                            raise _server_error(detail, key, status)
+                        if body is None:
+                            first.reschedule(None)
+                        mime = msg.get_response_headers().get_one("Content-Type") or ""
+                        yield stream, key, first, lambda: self.clock() - start, mime.startswith("application/json")
+                    finally:
+                        stream.close(None)
+        except TimeoutError:
+            if 400 <= msg.get_status() < 500:
+                raise _server_error({}, key, msg.get_status()) from None
+            raise ModelError("The server took too long to reply.", retry=True) from None
+        except GLib.Error as error:
+            if error.domain == GLib.quark_to_string(Gio.tls_error_quark()):
+                raise ModelError("The secure connection failed. Check the server's certificate.") from None
+            if error.domain == GLib.quark_to_string(Soup.session_error_quark()):
+                raise _invalid() from None
+            raise ModelError("Could not connect to the server or the connection was lost.", retry=True) from None
+
+    async def list_models(self, provider, key=None):
+        async with self._request(replace(provider), "/models", key=key) as (stream, secret, *_):
+            data = await _body(stream, MODELS)
+        if "error" in data:
+            raise _server_error(data, secret)
+        if not isinstance(data.get("data"), list):
+            raise _invalid()
+        result = []
+        for entry in data["data"]:
+            model = _string(_object(entry).get("id"))
+            name = _string(entry.get("name") or model)
+            modes = _object(entry.get("architecture") or {}).get("input_modalities")
+            images = "image" in modes if isinstance(modes, list) else None
+            result.append(ModelInfo(model, name, images))
+        return sorted(result, key=lambda item: item.name.casefold())
+
+    async def _chat(self, provider, choice, messages, backup=False, accepted=None):
+        body = dict(model=choice.model, messages=messages, stream=True)
+        if _openrouter(provider):
+            body["usage"] = {"include": True}
+            if not choice.thinking:
+                body["reasoning"] = {"enabled": False}
+        async with self._request(provider, "/chat/completions", body) as response:
+            if accepted:
+                accepted()
+            text, cost, delay, reasoned, streaming = await _read_chat(*response)
+        if provider.address.where == address.HERE:
+            cost = 0.0
+        return Reply(text, choice.model, provider, choice, cost, delay, reasoned, backup), streaming
+
+    async def _speech(self, provider, choice, wav, accepted=None):
+        body = Soup.Multipart.new("multipart/form-data")
+        body.append_form_string("model", choice.model)
+        body.append_form_string("response_format", "json")
+        body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
+        async with self._request(provider, "/audio/transcriptions", body) as (stream, key, *_):
+            if accepted:
+                accepted()
+            data = await _body(stream, LINE)
+        if "error" in data:
+            raise _server_error(data, key)
+        text = _string(data.get("text"))
+        _limit(len(text.encode()), TEXT)
+        return text.strip()
+
+    async def ask(self, role, build):
+        async def attempt(provider, choice, backup):
+            messages = build()
+            if inspect.isawaitable(messages):
+                messages = await messages
+            reply, _ = await self._chat(provider, choice, messages, backup)
+            return reply
+        return await self._try_choices(role, attempt)
+
+    async def transcribe(self, wav):
+        return await self._try_choices("speech", lambda p, c, backup: self._speech(p, c, wav))
+
+    def _resting(self, choice):
+        provider = self.store.provider(choice.provider)
+        return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()
+
+    async def _try_choices(self, role, attempt):
+        settings = self.store.settings
+        choices = settings.roles[role]
+        if not choices:
+            raise ModelError("No model is set up for this job.")
+        local = _destination(self.store.provider(choices[0].provider)).where == address.HERE
+        tried = []
+        last = ModelError("No model could be used.")
+        allowed = [c for c in choices if not local or settings.remote_backup[role] is True
+                   or _destination(self.store.provider(c.provider)).where == address.HERE]
+        # With nothing else left, waiting out a cooldown would only delay the user.
+        resting = all(self._resting(c) for c in allowed)
+        for index, choice in enumerate(choices):
+            # Keep the destination fixed while building a screenshot or unlocking a key.
+            provider = replace(self.store.provider(choice.provider))
+            target = _destination(provider)
+            if choice not in allowed or (self._resting(choice) and not resting):
+                continue
+            identity = (provider.id, target.url, choice.model)
+            tried.append(f"{provider.name} ({choice.model})")
+            self.on_active(role, provider, choice.model)
+            try:
+                if identity in self.cooldown and not resting:
+                    await self.list_models(provider)
+                    self.cooldown.pop(identity, None)
+                result = await attempt(provider, choice, index > 0)
+                self.cooldown.pop(identity, None)
+                return result
+            except ModelError as error:
+                last = error
+                if not error.retry:
+                    break
+                self.cooldown[identity] = self.clock() + 60
+        if tried:
+            raise ModelError(f"Tried {', '.join(tried)}. {last}", last.retry, last.status)
+        raise last
+
+    async def test(self, role, choice, report):
+        provider = replace(self.store.provider(choice.provider))
+        speech = role == "speech"
+        info = None
+        connected = allowed = False
+
+        def connection():
+            nonlocal connected
+            if not connected:
+                report(Check("Connection", True, "The server answered."))
+                connected = True
+
+        def accepted():
+            nonlocal allowed
+            connection()
+            # Some providers make the model list public. Only a POST tests access.
+            report(Check("Key", True, "The server allowed the request."))
+            allowed = True
+
+        try:
+            if speech:
+                await self._speech(provider, choice, _silence(), accepted)
+            else:
+                try:
+                    available = await self.list_models(provider)
+                    info = next((m for m in available if m.id == choice.model), None)
+                except ModelError as error:
+                    if error.status != 404:  # A typed model can work without a list.
+                        raise
+                connection()
+                if info and info.images is False:
+                    report(Check("Key", None, "Only the model list was requested."))
+                    report(Check("Model", True, "The server lists this model."))
+                    report(Check("Understands pictures", False, "This model accepts text only."))
+                    return
+                messages, x, y = _picture()
+                reply, streaming = await self._chat(provider, choice, messages, accepted=accepted)
+        except ModelError as error:
+            if not connected and (error.status is None or 300 <= error.status < 400):
+                report(Check("Connection", False, str(error)))
+                return
+            connection()
+            if not allowed:
+                if error.status in (401, 403):
+                    report(Check("Key", False, str(error)))
+                    return
+                report(Check("Key", None, "Could not verify access."))
+            label = "Transcription" if speech else "Model"
+            if info and error.status in (400, 415, 422):
+                report(Check("Model", True, "The server lists this model."))
+                label = "Understands pictures"
+            report(Check(label, False, str(error)))
+            return
+
+        if speech:
+            report(Check("Transcription", True, "The server accepted one second of silence."))
+            return
+        report(Check("Model", True, "The model answered."))
+        try:
+            point = actions.one_object(reply.text)
+            accurate = math.hypot(point["x"] - x, point["y"] - y) <= 40
+        except (actions.Rejected, KeyError, TypeError, OverflowError):
+            report(Check("Understands pictures", False, "The model did not give a point in the picture."))
+        else:
+            report(Check("Understands pictures", accurate, "It found the blue circle." if accurate else
+                         "It sees pictures but points inaccurately. Clicks may miss."))
+        report(Check("Streaming", streaming, "The reply came in parts." if streaming else
+                     "The server sent the whole answer at once."))
+        if choice.thinking:
+            report(Check("Thinking off", None, "Thinking was allowed."))
+        else:
+            report(Check("Thinking off", not reply.reasoned, "Thinking was still on." if reply.reasoned else
+                         "No thinking was reported."))
+        report(Check("Time to first token", True, f"{reply.first_token:.2f} seconds."))
+
+
+def _silence():
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(32000))
+    return data.getvalue()
+
+
+def _picture():
+    # 250 pixels, so each pixel covers four units of the requested scale.
+    pixels = bytearray(b"\xff" * (250 * 250 * 3))
+    positions = [(x, y) for x in (45, 125, 205) for y in (45, 125, 205)]
+    target = secrets.choice(positions)
+    for cx, cy in positions:
+        circle = (cx, cy) == target
+        colour = b"\x00\x40\xff" if circle else secrets.choice((b"\xff\x40\x00", b"\x00\xbb\x40"))
+        for y in range(cy - 23, cy + 24):
+            for x in range(cx - 23, cx + 24):
+                if not circle or (x - cx)**2 + (y - cy)**2 <= 23**2:
+                    offset = (y * 250 + x) * 3
+                    pixels[offset:offset + 3] = colour
+    texture = Gdk.MemoryTexture.new(250, 250, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(pixels), 750)
+    png = base64.b64encode(texture.save_to_png_bytes().get_data()).decode()
+    prompt = ('Find the centre of the blue circle. Use 0 to 1000 on both axes, from the top left. '
+              'Answer only with JSON {"x":number,"y":number}.')
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}},
+    ]}]
+    return messages, target[0] * 4, target[1] * 4

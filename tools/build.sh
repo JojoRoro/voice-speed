@@ -9,8 +9,11 @@ mkdir -p .build
 work=$(mktemp -d .build/build.XXXXXX)
 flatpak build-init "$work" "$id" org.gnome.Platform org.gnome.Platform 50
 install -Dm755 src/main.py "$work/files/bin/voice-speed"
-install -m644 src/access.py src/portal.py src/pad.py src/preview.py src/proof.py "$work/files/bin/"
-flatpak build-finish --no-inherit-permissions --socket=wayland --command=voice-speed "$work"
+for file in src/*.py; do
+    test "$file" = src/main.py || install -m644 "$file" "$work/files/bin/"
+done
+flatpak build-finish --no-inherit-permissions \
+    --share=network --socket=wayland --socket=pulseaudio --command=voice-speed "$work"
 python3 -B tools/check_permissions.py "$manifest" "$work/metadata"
 flatpak build-export .build/repo "$work"
 # The runtime address lets an installer offer GNOME 50 if it is missing.

@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from src import portal as p
+import portal as p
 
 V = p.GLib.Variant
 
@@ -33,7 +33,7 @@ class FakeBus:
         callback = self.signals[interface, signal, path]
         callback(self, ":1.10", path, interface, signal, parameters)
 
-    def call(self, name, path, interface, method, params, reply, flags, timeout, cancel, callback):
+    def call(self, name, path, interface, method, params, reply, flags, timeout, cancel, callback, *data):
         self.sent.append((interface, method))
         if method == "Close":
             self.closed.append((interface, path))
@@ -57,7 +57,8 @@ class PortalTests(unittest.TestCase):
         self.bus = FakeBus()
         self.enterContext(patch.object(p.Gio, "bus_get_sync", return_value=self.bus))
         self.error, self.stop, self.ready = Mock(), Mock(), Mock()
-        self.portal = p.Portal(self.error, self.stop)
+        self.shortcut = Mock()
+        self.portal = p.Portal(self.error, self.stop, self.shortcut)
         self.addCleanup(self.portal.close)
 
     def respond(self, interface, method, signature, results=None, code=0):
@@ -76,20 +77,21 @@ class PortalTests(unittest.TestCase):
         replied(self.bus, V("(o)", (request,)))
         return args
 
-    def bind(self, trigger="Super+Shift+Backspace"):
+    def bind(self, **keys):
         bound = Mock()
-        self.portal.bind_stop(bound)
+        self.portal.bind_shortcuts(bound)
         self.respond(p.SHORTCUTS, "CreateSession", "(a{sv})")
-        shortcuts = [("stop", {"trigger_description": V("s", trigger)})]
+        keys = keys or {"stop": "Super+Shift+Backspace"}
+        shortcuts = [(name, {"trigger_description": V("s", key)}) for name, key in keys.items()]
         session, offered, _, _ = self.respond(
             p.SHORTCUTS, "BindShortcuts", "(oa(sa{sv})sa{sv})",
             {"shortcuts": V("a(sa{sv})", shortcuts)})
-        self.assertEqual([item[0] for item in offered], ["stop"])
-        if trigger:
-            bound.assert_called_once_with(trigger)
-        else:
-            bound.assert_not_called()
+        self.assertEqual([item[0] for item in offered], ["stop", "allow", "talk"])
+        bound.assert_called_once_with({name: key for name, key in keys.items() if key})
         return session
+
+    def press(self, session, name, signal="Activated"):
+        self.bus.emit(p.SHORTCUTS, signal, p.PATH, V("(osta{sv})", (session, name, 0, {})))
 
     def lock_state(self, session, locked):
         state = {"screensaver-active": V("b", locked), "session-state": V("u", 1)}
@@ -105,19 +107,20 @@ class PortalTests(unittest.TestCase):
         return session, unlocked, timer.call_args.args[1]
 
     def share(self, scope, sources, devices=3):
-        interface = p.REMOTE if scope == "proof" else p.SCREENCAST
-        if scope == "proof":
+        interface = p.REMOTE if scope == "screen" else p.SCREENCAST
+        if scope == "screen":
             lock, unlocked, _ = self.watch_lock()
             self.lock_state(lock, False)
             unlocked.assert_called_once_with()
         self.portal.share(scope, self.ready)
         self.respond(interface, "CreateSession", "(a{sv})")
-        if scope == "proof":
+        if scope == "screen":
             _, options = self.respond(p.REMOTE, "SelectDevices", "(oa{sv})")
             self.assertEqual(options["types"], 3)
         session, options = self.respond(p.SCREENCAST, "SelectSources", "(oa{sv})")
         self.assertEqual(options["types"], 2 if scope == "window" else 1)
         self.assertFalse(options["multiple"])
+        self.assertEqual(options["cursor_mode"], 4)
         streams = [(i, {"source_type": V("u", kind)}) for i, kind in enumerate(sources, 42)]
         self.respond(interface, "Start", "(osa{sv})",
                      {"streams": V("a(ua{sv})", streams), "devices": V("u", devices)})
@@ -133,32 +136,33 @@ class PortalTests(unittest.TestCase):
 
     def test_shortcut_halts_pending_open(self):
         shortcut = self.bind()
-        self.share("proof", [1])
-        for key in ("other", "stop", "stop"):
-            self.bus.emit(p.SHORTCUTS, "Activated", p.PATH, V("(osta{sv})", (shortcut, key, 0, {})))
-            if key == "other":
-                self.stop.assert_not_called()
+        self.share("screen", [1])
+        self.press(shortcut, "other")
+        self.stop.assert_not_called()
+        self.press("/another/session", "stop")
+        self.stop.assert_not_called()
+        self.press(shortcut, "stop")
+        self.press(shortcut, "stop")
         self.stop.assert_called_once()
         self.bus.opened()
         self.bus.fds.get.assert_not_called()
         self.ready.assert_not_called()
         self.assertIsNone(self.portal.input_session)
 
-    def test_no_key_assigned(self):
-        self.bind("")
-        self.error.assert_called_once()
+    def test_other_shortcuts(self):
+        session = self.bind(stop="A", allow="B", talk="")
+        self.press(session, "allow")
+        self.press(session, "talk")
+        self.press(session, "talk", "Deactivated")
+        self.press("/another/session", "allow")
+        self.assertEqual([call.args for call in self.shortcut.call_args_list],
+                         [("allow", True), ("talk", True), ("talk", False)])
+        self.stop.assert_not_called()
+        self.portal.close()
         self.assertFalse(self.bus.signals)
 
-    def test_no_input_without_stop_shortcut(self):
-        session, _, _ = self.watch_lock()
-        self.lock_state(session, False)
-        self.portal.share("proof", self.ready)
-        self.error.assert_called_once()
-        self.assertNotIn((p.REMOTE, "CreateSession"), self.bus.sent)
-
     def test_no_input_without_lock_monitor(self):
-        self.bind()
-        self.portal.share("proof", self.ready)
+        self.portal.share("screen", self.ready)
         self.error.assert_called_once()
         self.assertNotIn((p.REMOTE, "CreateSession"), self.bus.sent)
 
@@ -184,12 +188,35 @@ class PortalTests(unittest.TestCase):
 
     def test_share_revoked(self):
         self.bind()
-        session = self.share("proof", [1])
+        session = self.share("screen", [1])
         self.bus.opened()
         self.assertEqual(self.portal.input_session, session)
         self.bus.emit(p.SESSION, "Closed", session, V("(a{sv})", ({},)))
         self.stop.assert_called_once()
         self.assertIsNone(self.portal.input_session)
+
+    def test_input_goes_to_the_open_session_only(self):
+        self.portal.send_input(42, "NotifyKeyboardKeysym", "iu", 97, 1)
+        self.assertEqual(self.bus.pending, [])
+        session = self.share("screen", [1])
+        self.bus.opened()
+        self.portal.send_input(42, "NotifyPointerMotionAbsolute", "dd", 1.5, 2.5)
+        self.portal.send_input(42, "NotifyPointerButton", "iu", 272, 1)
+        sent = [(method, params.unpack()) for _, method, params, _ in self.bus.pending]
+        self.assertEqual(sent, [("NotifyPointerMotionAbsolute", (session, {}, 42, 1.5, 2.5)),
+                                ("NotifyPointerButton", (session, {}, 272, 1))])
+        self.portal.close()
+        self.portal.send_input(42, "NotifyPointerButton", "iu", 272, 0)
+        self.assertEqual(len(self.bus.pending), 2)
+
+    def test_refused_input_stops(self):
+        self.share("screen", [1])
+        self.bus.opened()
+        self.portal.send_input(42, "NotifyPointerButton", "iu", 272, 1)
+        with patch.object(self.bus, "call_finish", side_effect=p.GLib.Error("no")):
+            callback = self.bus.pending.pop()[3]
+            callback(self.bus, None, self.portal.input_session)
+        self.stop.assert_called_once()
 
     def test_portal_disappeared(self):
         self.share("window", [2])
@@ -230,6 +257,6 @@ class PortalTests(unittest.TestCase):
 
     def test_wrong_devices(self):
         self.bind()
-        self.share("proof", [1], devices=7)
+        self.share("screen", [1], devices=7)
         self.error.assert_called_once()
         self.assertIsNone(self.bus.opened)

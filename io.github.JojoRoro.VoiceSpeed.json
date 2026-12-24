@@ -4,14 +4,14 @@
   "runtime-version": "50",
   "sdk": "org.gnome.Platform",
   "command": "voice-speed",
-  "finish-args": ["--socket=wayland"],
+  "finish-args": ["--share=network", "--socket=wayland", "--socket=pulseaudio"],
   "modules": [
     {
       "name": "voice-speed",
       "buildsystem": "simple",
       "build-commands": [
         "install -Dm755 main.py /app/bin/voice-speed",
-        "install -m644 access.py portal.py pad.py preview.py proof.py /app/bin/"
+        "rm main.py && install -m644 *.py /app/bin/"
       ],
       "sources": [{"type": "dir", "path": "src"}]
     }

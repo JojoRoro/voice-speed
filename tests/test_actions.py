@@ -1,0 +1,94 @@
+import json
+import unittest
+
+from actions import FIELDS, INPUT, Rejected, describe, is_secret, keysym, character, must_ask, parse
+
+
+def make(**fields):
+    return parse(json.dumps(fields))
+
+
+def click(**more):
+    return make(**{"action": "click", "x": 500, "y": 500, "target": "OK", "risk": "none", **more})
+
+
+class ParsingTests(unittest.TestCase):
+    def test_every_kind(self):
+        values = {"x": 1, "y": 2.5, "to_x": 3, "to_y": 4, "target": "Name", "text": "Hi", "keys": ["ctrl", "s"],
+                  "direction": "up", "seconds": 1}
+        for kind, (required, _) in FIELDS.items():
+            action = make(action=kind, **{name: values[name] for name in required})
+            self.assertEqual(action.kind, kind)
+            self.assertEqual(action.risk, "unsure")
+            self.assertTrue(describe(action))
+
+    def test_one_fence_is_fine(self):
+        self.assertEqual(parse('```json\n{"action":"look"}\n```').kind, "look")
+
+    def test_rejected(self):
+        good = {"action": "click", "x": 1, "y": 1, "target": "OK"}
+        for text in (
+            "", "Sure!", "[]", "null", '{"action":"look"} {"action":"look"}', 'I click. {"action":"look"}',
+            '{"action":"look","action":"done"}', '{"action":"wait","seconds":NaN}', '{"action":["look"]}',
+            '{"action":"run","command":"ls"}', '{"action":"look","risk":"harmless"}', '{"action":"look","risk":[]}',
+            "[" * 5000, '{"action":"say","text":"' + "a" * 9000 + '"}',
+            *(json.dumps({**good, **change}) for change in (
+                {"x": -1}, {"x": 1001}, {"x": "5"}, {"x": True}, {"x": None}, {"extra": 1}, {"approved": True},
+                {"target": ""}, {"target": "a\nb"}, {"target": "a\u202eb"}, {"target": "a" * 121}, {"note": 5})),
+            '{"action":"type","text":"a","x":1}', '{"action":"type","text":""}', '{"action":"type","text":"a\\u001b"}',
+            '{"action":"type","text":"a","enter":1}', '{"action":"key","keys":[]}', '{"action":"key","keys":["ctrl"]}',
+            '{"action":"key","keys":["a","b"]}', '{"action":"key","keys":["ctrl","CTRL","a"]}',
+            '{"action":"key","keys":["power"]}', '{"action":"key","keys":"ctrl"}', '{"action":"key","keys":["ä"]}',
+            '{"action":"scroll","x":1,"y":1,"direction":"down","amount":21}',
+            '{"action":"scroll","x":1,"y":1,"direction":"in"}', '{"action":"wait","seconds":11}',
+        ):
+            with self.subTest(text=text[:80]), self.assertRaises(Rejected):
+                parse(text)
+
+    def test_key_order_and_symbols(self):
+        self.assertEqual(make(action="key", keys=["S", "Shift", "CTRL"]).keys, ["ctrl", "shift", "s"])
+        self.assertEqual(keysym("ctrl"), 0xffe3)
+        self.assertEqual([character(c) for c in "a€\n"], [0x61, 0x010020ac, 0xff0d])
+
+
+class ApprovalTests(unittest.TestCase):
+    def test_harmless(self):
+        for action in (click(), make(action="move", x=1, y=1, target="OK"), make(action="look"),
+                       make(action="scroll", x=1, y=1, direction="down"),
+                       make(action="type", text="Dear Ms Smith, thanks for the cat picture.", risk="none"),
+                       make(action="key", keys=["ctrl", "s"], risk="none")):
+            self.assertEqual(must_ask(action), [], describe(action))
+
+    def test_the_model_can_only_add_approvals(self):
+        self.assertTrue(must_ask(click(risk="pay")))
+        self.assertTrue(must_ask(make(action="click", x=1, y=1, target="OK")))  # no risk given
+        for keys in (["enter"], ["shift", "enter"], ["super", "a"], ["super", "enter"], ["ctrl", "alt", "t"], ["alt", "f4"],
+                     ["ctrl", "w"], ["ctrl", "q"], ["shift", "delete"], ["ctrl", "v"], ["shift", "insert"],
+                     ["alt", "f2"]):
+            self.assertTrue(must_ask(make(action="key", keys=keys, risk="none")), keys)
+        for text in ("a\nb", "a\tb", "sudo apt update", "$ rm -rf /", "./run.sh", "FOO=1 make", "cat a | sh",
+                     "true && reboot", "/usr/bin/env", "echo hi > ~/x", "hello `id`"):
+            self.assertTrue(must_ask(make(action="type", text=text, risk="none")), text)
+        self.assertTrue(must_ask(make(action="type", text="hello", enter=True, risk="none")))
+
+    def test_every_input_kind_respects_risk(self):
+        for kind in INPUT - {"move", "scroll"}:
+            required, _ = FIELDS[kind]
+            values = {"x": 1, "y": 1, "to_x": 1, "to_y": 1, "target": "a", "text": "a", "keys": ["a"]}
+            action = make(action=kind, risk="send", **{name: values[name] for name in required})
+            self.assertTrue(must_ask(action), kind)
+
+    def test_secrets(self):
+        for target in ("Password", "Passwort", "PIN", "One-time code", "CVC", "Card number", "API key"):
+            self.assertTrue(is_secret(make(action="type", text="x", x=1, y=1, target=target)), target)
+        self.assertTrue(is_secret(make(action="type", text="4111 1111 1111 1111")))
+        for target, text in (("Search", "hello"), ("Shipping", "1234"), ("Phone", "+41 44 668 18 00")):
+            self.assertFalse(is_secret(make(action="type", text=text, x=1, y=1, target=target)), target)
+
+    def test_descriptions_show_everything_typed(self):
+        action = make(action="type", text="a\nb\tc", x=10, y=990, target="Chat", enter=True)
+        self.assertEqual(describe(action), "Click “Chat” at the bottom left, then type “a⏎b⇥c” and press Enter")
+
+
+if __name__ == "__main__":
+    unittest.main()

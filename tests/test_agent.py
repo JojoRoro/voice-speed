@@ -1,0 +1,319 @@
+"""The whole loop against a fake model, screen, mouse and user."""
+
+import asyncio
+import json
+import types
+import unittest
+from unittest.mock import patch
+
+import agent as module
+from agent import Agent, Problem
+import hands as hands_module
+from hands import Hands, Stopped
+from vision import THUMB
+
+SIZE = (1000, 1000)
+BLACK = bytes(THUMB[0] * THUMB[1])
+
+
+class ModelError(Exception):
+    pass
+
+
+class Picture:
+    width, height, black = 1000, 1000, False
+
+    def __init__(self, number):
+        self.number = number
+
+    def thumb(self):
+        data = bytearray(BLACK)
+        for y in range(10):  # a cell that differs for every picture number
+            start = (self.number // 32 % 18 * 10 + y) * THUMB[0] + self.number % 32 * 10
+            data[start:start + 10] = b"\xff" * 10
+        return bytes(data)
+
+    def patch(self, x, y, width, height):
+        return bytes([0, 0, 0, 0]) * 100
+
+    def jpeg(self, longest=1600):
+        return b"picture %d" % self.number
+
+    def closer(self, x, y):
+        return b"closer", [0, 0, 250, 250]
+
+
+class World:
+    """Model replies come from a list. Clicks and keys change the picture unless `dead`."""
+
+    def __init__(self, *script, judge=None, planner=None, mode="supervised", look=False, **limits):
+        self.script = [s if isinstance(s, str) else json.dumps(s) for s in script]
+        self.judge, self.planner = list(judge or ()), planner
+        self.events, self.lines, self.stories, self.asked, self.approvals = [], [], [], [], []
+        self.now, self.dead, self.on_event = 0.0, False, None
+        self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
+        self.latest, self.pointer = Picture(0), (500, 500)
+        self.settings = types.SimpleNamespace(
+            mode=mode, max_steps=limits.get("steps", 40), max_minutes=limits.get("minutes", 10),
+            max_usd=limits.get("usd", 1), roles={"judge": bool(judge), "planner": bool(planner)})
+        self.hands = None if look else Hands(self.send, SIZE, 900, 40, sleep=self.sleep)
+        self.agent = Agent("Do it", self, self, self.hands, self, self.settings, clock=lambda: self.now, sleep=self.sleep)
+
+    async def sleep(self, seconds):
+        self.now += seconds
+        await asyncio.sleep(0)
+
+    # mouse and keyboard
+    def send(self, method, signature, *values):
+        kind = method.removeprefix("Notify")
+        if kind == "PointerMotionAbsolute":
+            self.pointer = values
+        else:
+            self.events.append((kind, *values))
+            if not self.dead:
+                self.latest = Picture(self.latest.number + 1)
+        if self.on_event:
+            self.on_event(kind)
+
+    # models
+    async def ask(self, role, build=None):
+        if build is None:  # the user interface has a method of the same name
+            self.asked.append(role)
+            return self.answers.pop(0) if self.answers else ""
+        messages = await build()
+        self.stories.append((role, messages[1]["content"][0]["text"], messages[0]["content"],
+                             sum(part["type"] == "image_url" for part in messages[1]["content"])))
+        text = {"actor": lambda: self.script.pop(0) if self.script else '{"action":"done","text":"End"}',
+                "judge": lambda: self.judge.pop(0) if self.judge else '{"verdict":"progress","reason":"ok"}',
+                "planner": lambda: self.planner}[role]()
+        return types.SimpleNamespace(text=text, cost=.01)
+
+    # user interface
+    def state(self, *_):
+        pass
+
+    def spent(self, *_):
+        pass
+
+    def log(self, kind, text):
+        self.lines.append((kind, text))
+
+    async def approve(self, text, reasons):
+        self.approvals.append((text, reasons, len(self.events)))
+        return self.decisions.pop(0) if self.decisions else True
+
+    async def paused(self, reason):
+        self.lines.append(("paused", reason))
+
+    async def more(self, reached):
+        self.asked.append(reached)
+        return self.go_on
+
+    def has_focus(self):
+        return self.focus
+
+    def untypeable(self, text):
+        return self.odd
+
+    def run(self):
+        loop = asyncio.SelectorEventLoop()
+        try:
+            with patch.object(module, "_model_error", lambda: ModelError), \
+                    patch.object(hands_module, "monotonic", lambda: self.now):
+                return loop.run_until_complete(asyncio.wait_for(self.agent.run(), 20))
+        finally:
+            loop.close()
+
+    def logged(self, kind):
+        return [text for k, text in self.lines if k == kind]
+
+
+def click(x=300, y=400, **more):
+    return {"action": "click", "x": x, "y": y, "target": "Button", "risk": "none", **more}
+
+
+DONE = {"action": "done", "text": "Finished"}
+PRESSES = [("PointerButton", 0x110, 1), ("PointerButton", 0x110, 0)]
+
+
+class ActingTests(unittest.TestCase):
+    def test_click_where_the_model_said(self):
+        world = World(click(), DONE)
+        world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (300, 400))
+        self.assertEqual(world.run(), "Finished")
+        self.assertEqual(world.events, PRESSES)
+        self.assertEqual(world.logged("result"), ["Done. The screen changed."])
+        self.assertIn("Click “Button”", world.stories[1][1])
+
+    def test_type_after_click(self):
+        world = World({"action": "type", "text": "hi", "x": 1, "y": 1, "target": "Name", "risk": "none"}, DONE)
+        world.run()
+        self.assertEqual(world.events[:3], PRESSES + [("KeyboardKeysym", ord("h"), 1)])
+
+    def test_a_reply_is_never_used_in_part(self):
+        world = World("I will click now.", json.dumps(click()) * 2, {**click(), "then": "enter"}, DONE)
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertTrue(any("could not be used" in t for t in world.logged("problem")))
+        self.assertTrue(any("loop" in t for t in world.logged("problem")))
+
+    def test_look_only(self):
+        for world in (World(click(), DONE, look=True), World(click(), DONE, mode="look")):
+            self.assertEqual(world.run(), "Finished")
+            self.assertEqual((world.events, world.pointer), ([], (500, 500)))
+            self.assertIn("You can only look", world.stories[0][2])
+
+    def test_switching_to_look_only_during_a_task(self):
+        world = World(click(), click(), DONE)
+        world.on_event = lambda kind: kind == "PointerButton" and setattr(world.settings, "mode", "look")
+        world.run()
+        self.assertEqual(world.events, PRESSES)
+
+    def test_stop_during_a_click(self):
+        world = World(click(), click(), DONE)
+        world.on_event = lambda kind: kind == "PointerButton" and world.hands.live and world.hands.stop()
+        with self.assertRaises(Stopped):
+            world.run()
+        self.assertEqual(world.events, PRESSES)
+
+    def test_target_changed_since_the_decision(self):
+        world = World(click(), DONE)
+        with patch.object(module, "changed", return_value=.9):
+            world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("changed at the target", world.logged("result")[0])
+
+    def test_the_user_takes_the_mouse(self):
+        world = World(click(), DONE)
+
+        def pull_away(kind):
+            if world.pointer == (300, 400):
+                world.pointer = (700, 700)
+        world.on_event = pull_away
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertTrue(world.logged("paused"))
+
+    def test_typing_needs_the_right_window(self):
+        world = World({"action": "type", "text": "hi", "risk": "none"}, {"action": "key", "keys": ["a"], "risk": "none"}, DONE)
+        world.focus = True
+        world.run()
+        self.assertEqual(world.events, [])
+
+    def test_untypeable_and_secret_text(self):
+        world = World({"action": "type", "text": "漢", "risk": "none"},
+                      {"action": "type", "text": "x", "x": 1, "y": 1, "target": "Password", "risk": "none"}, DONE)
+        world.odd = "“漢”"
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertTrue(any("yourself" in question for question in world.asked))
+
+
+class ApprovalTests(unittest.TestCase):
+    def test_nothing_happens_before_the_answer(self):
+        world = World(click(risk="send"), DONE)
+        world.run()
+        (text, reasons, before), = world.approvals
+        self.assertEqual((text, before), ("Click “Button” at the left", 0))
+        self.assertEqual(world.events, PRESSES)
+
+    def test_no_and_no_answer(self):
+        world = World(*[click(risk="send")] * 3, DONE)
+        world.decisions = [False, None, False]
+        world.answers = ["Use the menu"]
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("You refused several", world.asked[0])
+        self.assertIn("The user says: Use the menu", world.stories[-1][1])
+
+    def test_step_by_step(self):
+        world = World(click(), {"action": "move", "x": 1, "y": 1, "target": "a"},
+                      {"action": "scroll", "x": 1, "y": 1, "direction": "up"}, DONE, mode="step")
+        world.decisions = [False] * 3
+        world.run()
+        self.assertEqual(len(world.approvals), 3)
+        self.assertEqual((world.events, world.pointer), ([], (500, 500)))
+
+    def test_the_judge_can_require_an_approval(self):
+        world = World(*[click(n * 100, n * 100) for n in range(1, 7)], DONE,
+                      judge=['{"verdict":"risky","reason":"It could send mail"}'])
+        world.run()
+        self.assertEqual([reasons for _, reasons, _ in world.approvals], [["the judge warns: It could send mail"]])
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_stages(self):
+        world = World(*[click()] * 9, DONE, planner="Use the keyboard.")
+        world.dead = True
+        world.answers = ["Leave it"]
+        world.run()
+        story = world.stories[-1][1]
+        notes = ["Look closely", "clearly different method", "Advice from a planner: Use the keyboard.", "You were stuck"]
+        self.assertEqual(sorted(notes, key=story.find), notes)
+        self.assertIn("I am stuck", world.asked[0])
+
+    def test_done_is_checked(self):
+        world = World(click(), DONE, DONE, judge=['{"verdict":"not done","reason":"The form is empty"}',
+                                                  '{"verdict":"done","reason":"ok"}'])
+        world.run()
+        self.assertIn("a check disagrees: The form is empty", world.stories[-2][1])
+
+    def test_a_broken_judge_does_not_stop_the_task(self):
+        world = World(DONE, judge=["Looks good to me"])
+        self.assertEqual(world.run(), "Finished")
+        self.assertIn("could not check", world.logged("problem")[0])
+
+    def test_black_pictures_are_never_sent(self):
+        world = World(DONE)
+        world.latest.black = True
+        with self.assertRaises(Problem):
+            world.run()
+        self.assertEqual(world.stories, [])
+
+    def test_no_picture(self):
+        world = World(DONE)
+        world.latest = None
+        with self.assertRaises(Problem):
+            world.run()
+
+    def test_zoom_is_sent_once(self):
+        world = World({"action": "zoom", "x": 1, "y": 1}, {"action": "look"}, DONE)
+        world.run()
+        self.assertEqual([pictures for *_, pictures in world.stories], [1, 2, 1])
+
+
+class LimitTests(unittest.TestCase):
+    def test_limits(self):
+        look = {"action": "look"}
+        for limits, reached in (({"steps": 2}, "2 steps"), ({"usd": .02}, "$0.02")):
+            world = World(*[look] * 9, **limits)
+            self.assertEqual(world.run(), "Stopped at the limit.")
+            self.assertEqual((world.asked, len(world.stories)), ([reached], 2))
+        world = World(*[{"action": "wait", "seconds": 10}] * 20, minutes=1)
+        world.run()
+        self.assertEqual((world.asked, len(world.stories)), (["1 minutes"], 6))
+
+    def test_continue(self):
+        world = World(*[{"action": "look"}] * 3, DONE, steps=2)
+        world.go_on = True
+        self.assertEqual(world.run(), "Finished")
+        self.assertEqual(world.asked, ["2 steps"])
+
+    def test_waiting_for_the_user_costs_no_time(self):
+        world = World(click(risk="send"), {"action": "look"}, DONE, minutes=1)
+
+        async def slow(text, reasons):
+            world.now += 600
+            return True
+        world.approve = slow
+        self.assertEqual(world.run(), "Finished")
+
+    def test_the_user_adds_something(self):
+        world = World({"action": "look"}, DONE)
+        world.agent.tell("Use the second one")
+        world.run()
+        self.assertIn("The user adds: Use the second one", world.stories[0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()

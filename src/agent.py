@@ -1,0 +1,416 @@
+"""One task: look, ask the model for one action, check it, get approval, act, check the effect.
+
+The parts it needs are passed in, so tests can run it with a fake model, screen and mouse:
+  client  models.Client             eyes   eyes.Eyes
+  hands   hands.Hands, or None when only looking is possible
+  ui      the main window: state, log, spent (plain calls); approve, ask, more, paused (await the user);
+          has_focus, untypeable (questions about the desktop)
+"""
+
+import asyncio
+import base64
+from math import dist
+from time import monotonic
+
+from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse
+from hands import NEAR, RIGHT, TakenOver
+import prompts
+from vision import Loops, cells, changed
+
+VERDICTS = ("progress", "stuck", "done", "not done", "risky")
+
+
+class Problem(Exception):
+    """Ends the task with a message for the user."""
+
+
+class Agent:
+    def __init__(self, goal, client, eyes, hands, ui, settings, past=(), clock=monotonic, sleep=asyncio.sleep):
+        self.goal, self.client, self.eyes, self.hands = goal, client, eyes, hands
+        self.ui, self.settings, self.clock, self.sleep = ui, settings, clock, sleep
+        self.notes = list(past)  # what the model is told about the past
+        self.loops = Loops()
+        self.steps = self.good = self.stage = self.refused = self.unproven = 0
+        self.cost, self.cost_known = 0.0, True
+        self.started, self.waited = clock(), 0.0
+        self.seen = self.earlier = None  # the picture behind the current decision, and an older one
+        self.closer = None  # (jpeg, edges) for the next request
+        self.warning = None  # from the judge, makes the next action need approval
+        self.pausing = False
+
+    @property
+    def can_act(self):
+        return self.hands is not None and self.settings.mode != "look"
+
+    def tell(self, text):
+        """The user adds something while the task runs."""
+        self.notes.append(f"The user adds: {text}")
+
+    async def run(self):
+        """Returns the closing text. Raises Problem or models.ModelError."""
+        while True:
+            if self.pausing:
+                await self._pause("Paused by you.")
+            if not await self._within_limits():
+                return "Stopped at the limit."
+            self.steps += 1
+            try:
+                action = parse(await self._ask("actor", self._actor_messages))
+            except Rejected as error:
+                self.ui.log("problem", f"The model's reply could not be used. {error}")
+                self.notes.append(f"Your reply was rejected and nothing happened: {error}")
+                await self._trouble(self.loops.reject())
+                continue
+            if action.kind in INPUT:
+                await self._act(action)
+                if self.steps % 5 == 0:
+                    await self._routine_check()
+            elif action.kind == "done":
+                if await self._really_done(action):
+                    return action.text
+            else:
+                await self._talk(action)
+
+    # Asking models
+
+    async def _ask(self, role, build):
+        self.ui.state("thinking" if role == "actor" else "checking")
+        reply = await self.client.ask(role, build)
+        if reply.cost is None:
+            self.cost_known = False
+        else:
+            self.cost += reply.cost
+        self.ui.spent(self.cost, self.cost_known, self.steps)
+        return reply.text
+
+    async def _picture(self):
+        """A new picture. A black one is never sent to a model."""
+        picture = self._look()
+        if picture.black:
+            await self.sleep(1)  # the screen may just be waking up
+            picture = self._look()
+        if picture.black:
+            raise Problem("The shared picture is black, so nothing was sent to the model.")
+        return picture
+
+    def _look(self):
+        """The screen as it is now. The desktop reports every change by itself."""
+        if self.eyes.latest is None:
+            raise Problem("The shared picture is gone.")
+        return self.eyes.latest
+
+    def _story(self):
+        lines = [note[:600] for note in self.notes[-20:]]
+        return "\n".join(f"- {line}" for line in lines) or "- Nothing yet"
+
+    async def _actor_messages(self):
+        # Called again for every attempt, so a backup model always decides on a new picture.
+        self.earlier, self.seen = self.seen, await self._picture()
+        content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
+                   _image(self.seen.jpeg())]
+        if self.closer:
+            jpeg, (left, top, right, bottom) = self.closer
+            content += [_text(f"Closer view of the area from x {left} to {right} and y {top} to {bottom}. "
+                              "Your coordinates still refer to the full picture."), _image(jpeg)]
+            self.closer = None
+        system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY)
+        return [{"role": "system", "content": system}, {"role": "user", "content": content}]
+
+    def _where(self):
+        if self.eyes.pointer is None:
+            return ""
+        return "The mouse pointer is at x {:.0f}, y {:.0f}. It is not visible in the picture.\n".format(*self.eyes.pointer)
+
+    async def _side_messages(self, system, extra=""):
+        content = [_text(f"Task from the user: {self.goal}\n\nRecent actions:\n{self._story()}\n{extra}")]
+        if self.earlier:
+            content += [_text("Earlier picture:"), _image(self.earlier.jpeg(1000))]
+        content += [_text("Newest picture:"), _image((await self._picture()).jpeg())]
+        return [{"role": "system", "content": system}, {"role": "user", "content": content}]
+
+    def _has(self, role):
+        return bool(self.settings.roles[role])
+
+    async def _judge(self, extra=""):
+        """Returns (verdict, reason), or None when there is no usable judge."""
+        if not self._has("judge"):
+            return None
+        try:
+            raw = one_object(await self._ask("judge", lambda: self._side_messages(prompts.JUDGE, extra)))
+            verdict, reason = raw.get("verdict"), raw.get("reason", "")
+            if set(raw) - {"verdict", "reason"} or verdict not in VERDICTS or not isinstance(reason, str):
+                raise Rejected("Unexpected judge reply.")
+        except (Rejected, _model_error()) as error:
+            self.ui.log("problem", f"The judge could not check this step. {error}")
+            return None
+        reason = reason[:300]
+        self.ui.log("check", f"Judge: {verdict}. {reason}")
+        if verdict == "risky":
+            self.warning = reason or "no reason given"
+        return verdict, reason
+
+    # Steps without input
+
+    async def _talk(self, action):
+        text = describe(action)
+        if action.kind == "ask":
+            answer = await self._user(self.ui.ask(action.text))
+            self.notes.append(f"You asked: {action.text} The user answered: {answer or 'Continue.'}")
+        elif action.kind == "say":
+            self.ui.log("say", action.text)
+            self.notes.append(f"You told the user: {action.text}")
+        else:
+            self.ui.log("action", text)
+            self.notes.append(text)
+            if action.kind == "zoom":
+                self.closer = (await self._picture()).closer(action.x, action.y)
+            await self.sleep(action.seconds if action.kind == "wait" else .3)
+
+    async def _really_done(self, action):
+        problem = self.loops.done()
+        if problem:
+            self.loops.failed = False
+            self.notes.append("You said done, but your last step did not work. Check the newest picture.")
+            await self._trouble(problem)
+            return False
+        verdict = await self._judge(f"The agent now says it is finished: {action.text}")
+        if verdict and verdict[0] in ("not done", "stuck") and self.unproven < 2:
+            self.unproven += 1
+            self.notes.append(f"You said done, but a check disagrees: {verdict[1]}")
+            return False
+        self.ui.log("done", action.text)
+        if not verdict:
+            if self.can_act:
+                self.ui.log("check", "No second model checked that the task is complete.")
+        elif verdict[0] != "done":
+            self.ui.log("check", "The judge is not convinced that this is complete. Please check yourself.")
+        return True
+
+    # Input
+
+    async def _act(self, action):
+        text = describe(action)
+        if not self.can_act:
+            self.ui.log("problem", f"Not possible while only looking: {text}")
+            self.notes.append("You can only look. Mouse and keyboard are not available.")
+            await self._trouble(self.loops.reject())
+            return
+        self.ui.log("action", text)
+        if is_secret(action):
+            await self._user(self.ui.ask("Please enter the password, code or payment details yourself. "
+                                         "The model never types them. Continue when you are ready."))
+            self.notes.append("You must not type secrets. The user was asked to enter it and continued.")
+            return
+        if action.kind == "type" and (bad := self.ui.untypeable(action.text)):
+            self.ui.log("problem", f"Your keyboard layout cannot type {bad}. Nothing was typed.")
+            self.notes.append(f"Not done: the user's keyboard layout cannot type {bad}.")
+            self.loops.failed = True
+            return
+        if not await self._allowed(action, text):
+            return
+        self.ui.state("acting", text)
+        try:
+            result, worked = await self._perform(action)
+        except TakenOver as reason:
+            self.notes.append(f"{text}: interrupted. {reason} It may have happened only in part.")
+            self.loops.failed = True
+            await self._pause(str(reason))
+            return
+        self.ui.log("result", result)
+        self.notes.append(f"{text}: {result}")
+        self.good = self.good + 1 if worked else 0
+        if self.good >= 3:
+            self.stage = 0
+        await self._trouble(self.loops.step(action, self.eyes.latest.thumb(), worked))
+
+    async def _allowed(self, action, text):
+        reasons = must_ask(action)
+        if self.warning:
+            reasons.append(f"the judge warns: {self.warning}")
+        if self.settings.mode == "step" and not reasons:
+            reasons.append("you chose to approve every action")
+        if not reasons:
+            return True
+        self.ui.state("waiting", text)
+        answer = await self._user(self.ui.approve(text, reasons))
+        self.ui.log("decision", {True: "Allowed by you", False: "Refused by you"}.get(answer, "No answer in time, so no"))
+        if answer:
+            self.warning, self.refused = None, 0
+            return True
+        self.refused += 1
+        self.notes.append(f"{text}: the user refused. Do not try it again. Find another way or ask.")
+        if self.refused >= 3:
+            self.refused = 0
+            reply = await self._user(self.ui.ask("You refused several actions. What should I do instead?"))
+            self.notes.append(f"The user says: {reply or 'Continue.'}")
+        return False
+
+    async def _perform(self, a):
+        """Returns (what happened, whether it had a visible effect)."""
+        hands = self.hands
+        if a.x is None and self.ui.has_focus():
+            return ("Not done: the Voice Speed window has the keyboard focus. "
+                    "Click the window you want to use first."), False
+        points = [] if a.x is None else [(a.x, a.y)] + ([(a.to_x, a.to_y)] if a.kind == "drag" else [])
+        scale = self.seen.width / hands.width
+        now = self._look()
+        for x, y in points:
+            area = (x, y, int(120 * scale), int(60 * scale))
+            if changed(self.seen.patch(*area), now.patch(*area)) > .35:
+                return "Not done: the screen changed at the target since the last picture.", False
+        if points:
+            now, before = await self._reach(a.x, a.y)
+        else:
+            await self.sleep(.35)
+            before = self._look()
+        if a.kind == "move":
+            return "The pointer is there.", True
+        # Whatever changed while nothing was pressed changes by itself, such as a video.
+        self.loops.moving = cells(now.thumb(), before.thumb())
+
+        if a.kind in ("click", "double_click"):
+            await hands.click(count=2 if a.kind == "double_click" else 1)
+        elif a.kind == "right_click":
+            await hands.click(RIGHT)
+        elif a.kind == "drag":
+            await hands.drag(hands.point(a.to_x, a.to_y))
+        elif a.kind == "scroll":
+            axis, sign = DIRECTIONS[a.direction]
+            await hands.scroll(axis, sign * a.amount)
+        elif a.kind == "type":
+            if points:
+                await hands.click()
+                await self.sleep(.3)
+                if self.ui.has_focus():
+                    return "Not done: the click reached the Voice Speed window. Do not use that window.", False
+            await hands.type(a.text)
+            if a.enter:
+                await self.sleep(.2)
+                await hands.press(["enter"])
+        elif a.kind == "key":
+            await hands.press(a.keys)
+
+        after = await self._settled()
+        effect = cells(before.thumb(), after.thumb()) - self.loops.moving
+        if points and not effect:
+            near = (a.x, a.y, int(160 * scale), int(100 * scale))
+            effect = changed(before.patch(*near), after.patch(*near)) > .002
+        return ("Done. The screen changed.", True) if effect else ("Done, but nothing visible changed.", False)
+
+    async def _reach(self, x, y):
+        """Move to the target, prove that the pointer is there, and pause before any click.
+
+        Returns two pictures with the pointer in place, from before and after the pause.
+        """
+        target = self.hands.point(x, y)
+        await self.hands.travel(target)
+        for _ in range(20):
+            if self._at(target):
+                break
+            await self.sleep(.05)
+        else:
+            raise TakenOver("The pointer did not arrive at the target. You may have moved the mouse.")
+        arrived = self._look()
+        await self.sleep(.35)
+        if not self._at(target):
+            raise TakenOver("You moved the mouse.")
+        return arrived, self._look()
+
+    def _at(self, target):
+        return self.eyes.pointer is not None and dist(self.hands.point(*self.eyes.pointer), target) <= NEAR
+
+    async def _settled(self):
+        """Wait until the screen is calm again, for about two seconds at most."""
+        await self.sleep(.3)
+        last = self._look()
+        for _ in range(6):
+            await self.sleep(.2)
+            now = self._look()
+            if now is last or not cells(last.thumb(), now.thumb()) - self.loops.moving:
+                return now
+            last = now
+        return last
+
+    # Staying on track
+
+    async def _routine_check(self):
+        verdict = await self._judge()
+        if verdict and verdict[0] == "stuck":
+            await self._trouble(f"the judge sees no progress. {verdict[1]}", judged=True)
+        elif verdict and verdict[0] == "done":
+            self.notes.append("A check suggests that the task is complete. Say done if you agree.")
+
+    async def _trouble(self, problem, judged=False):
+        """Recovery in fixed order: look again, another method, the planner, the user."""
+        if not problem:
+            return
+        self.ui.log("problem", f"Possible loop: {problem}.")
+        self.loops.reset()
+        if not judged:
+            verdict = await self._judge(f"Automatic check: {problem}.")
+            if verdict and verdict[0] == "progress":
+                return
+        self.good = 0
+        self.stage += 1
+        if self.stage == 1:
+            self.notes.append(f"Warning: {problem}. Look closely at the newest picture before the next action.")
+        elif self.stage == 2:
+            self.notes.append(f"Warning: {problem}. Use a clearly different method now.")
+        elif self.stage == 3 and self._has("planner"):
+            try:
+                advice = await self._ask("planner", lambda: self._side_messages(prompts.PLANNER))
+            except _model_error() as error:
+                self.ui.log("problem", f"The planner could not help. {error}")
+                return
+            advice = advice.strip()[:1000]
+            self.ui.log("check", f"Planner: {advice}")
+            self.notes.append(f"Advice from a planner: {advice}")
+        else:
+            self.stage = 0
+            answer = await self._user(self.ui.ask(f"I am stuck: {problem}. What should I do?"))
+            self.notes.append(f"You were stuck. The user says: {answer or 'Try again.'}")
+
+    async def _within_limits(self):
+        s = self.settings
+        minutes = (self.clock() - self.started - self.waited) / 60
+        if self.steps >= s.max_steps:
+            reached = f"{self.steps} steps"
+        elif minutes >= s.max_minutes:
+            reached = f"{s.max_minutes} minutes"
+        elif self.cost >= s.max_usd:
+            reached = f"${self.cost:.2f}"
+        else:
+            return True
+        self.ui.log("problem", f"Limit reached: {reached}.")
+        if not await self._user(self.ui.more(reached)):
+            return False
+        self.steps, self.cost, self.started, self.waited = 0, 0.0, self.clock(), 0.0
+        return True
+
+    async def _pause(self, reason):
+        self.pausing = False
+        await self._user(self.ui.paused(reason))
+        if self.hands:
+            self.hands.obstacle = None
+        self.notes.append("There was a pause. The user may have changed something on the screen.")
+
+    async def _user(self, waiting):
+        """Time spent waiting for the user does not count against the limit."""
+        since = self.clock()
+        try:
+            return await waiting
+        finally:
+            self.waited += self.clock() - since
+
+
+def _text(text):
+    return {"type": "text", "text": text}
+
+
+def _image(jpeg):
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}}
+
+
+def _model_error():
+    from models import ModelError
+    return ModelError

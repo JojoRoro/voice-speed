@@ -1,5 +1,6 @@
 #!/bin/sh
-# Isolated unit tests. No Wayland socket, desktop bus, microphone or network.
+# Isolated unit tests, every file at the same time. No desktop, microphone or network.
+#   tools/test.sh [NAME...]    for example: tools/test.sh agent hands
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p .build
@@ -10,5 +11,16 @@ for directory in src tests tools; do
     install -m644 "$directory"/*.py "$work/files/$directory/"
 done
 install -m644 tools/start.sh "$work/files/tools/"
-flatpak build --runtime --readonly --build-dir=/app --die-with-parent \
-    --env=GST_REGISTRY=/tmp/registry.bin "$work" python3 -B -m unittest discover -s tests -v
+[ $# -gt 0 ] || set -- $(cd tests && ls test_*.py | sed 's/^test_//; s/\.py$//')
+for name in "$@"; do
+    (
+        flatpak build --runtime --readonly --build-dir=/app --die-with-parent \
+            --env=GST_REGISTRY=/tmp/registry.bin --env=PYTHONPATH=/app/src:/app \
+            "$work" timeout 120 python3 -B -m unittest "tests.test_$name" > "$work/$name.log" 2>&1 || touch "$work/failed"
+    ) &
+done
+wait
+for name in "$@"; do
+    echo "== $name: $(tail -n 1 "$work/$name.log") $(grep -o '^Ran .*' "$work/$name.log")"
+done
+[ ! -e "$work/failed" ] || { for name in "$@"; do tail -n 1 "$work/$name.log" | grep -q '^OK' || cat "$work/$name.log"; done; exit 1; }

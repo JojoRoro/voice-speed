@@ -1,0 +1,183 @@
+"""Settings on disk and keys in the desktop's secret storage. Keys never touch the file."""
+
+import asyncio
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import secrets
+
+import address
+
+ROLES = ("actor", "planner", "judge", "speech")
+MODES = ("supervised", "step", "look")
+LIMITS = {"pointer_speed": (200, 2500), "typing_delay": (15, 300), "max_steps": (1, 500),
+          "max_minutes": (1, 240), "max_usd": (0.01, 100.0)}
+
+
+@dataclass
+class Provider:
+    name: str
+    url: str
+    id: str = field(default_factory=lambda: secrets.token_hex(4))
+
+    @property
+    def address(self):
+        return address.parse(self.url)
+
+
+@dataclass
+class Choice:
+    provider: str  # Provider.id
+    model: str
+    thinking: bool = False
+
+
+@dataclass
+class Settings:
+    providers: list = field(default_factory=list)
+    # Per role: the preferred model first, then backups in order.
+    roles: dict = field(default_factory=lambda: {role: [] for role in ROLES})
+    remote_backup: dict = field(default_factory=lambda: {role: False for role in ROLES})
+    mode: str = "supervised"
+    whole_screen: bool = False
+    pointer_speed: int = 900  # logical pixels per second
+    typing_delay: int = 40  # milliseconds per character
+    max_steps: int = 40
+    max_minutes: int = 10
+    max_usd: float = 0.5
+    # "origin kind" pairs the user has been told about, kind is screenshots, text or voice.
+    disclosed: list = field(default_factory=list)
+
+
+def load(text):
+    """Read saved settings. Anything unexpected raises, so nothing is half applied."""
+    raw = json.loads(text)
+    result = Settings(**raw)
+    result.providers = [Provider(**p) for p in result.providers]
+    for provider in result.providers:
+        address.parse(provider.url)
+    known = {p.id for p in result.providers}
+    if set(result.roles) != set(ROLES) or set(result.remote_backup) != set(ROLES):
+        raise ValueError("unknown roles")
+    result.roles = {role: [Choice(**c) for c in choices] for role, choices in result.roles.items()}
+    if any(c.provider not in known for choices in result.roles.values() for c in choices):
+        raise ValueError("model without a provider")
+    if result.mode not in MODES or type(result.whole_screen) is not bool:
+        raise ValueError("bad control settings")
+    for name, (low, high) in LIMITS.items():
+        if not low <= getattr(result, name) <= high:
+            raise ValueError(f"{name} out of range")
+    return result
+
+
+class Store:
+    """One instance per app. Call save() after changing `settings`."""
+
+    def __init__(self, path, vault):
+        self.path = Path(path)
+        self.vault = vault
+        self.problem = None
+        try:
+            self.settings = load(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self.settings = Settings()
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.settings = Settings()
+            self.problem = "Saved settings could not be read. Defaults are in use."
+
+    def save(self):
+        text = json.dumps(asdict(self.settings), indent=1)
+        load(text)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".new")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, self.path)
+
+    def provider(self, provider_id):
+        return next(p for p in self.settings.providers if p.id == provider_id)
+
+    async def key(self, provider):
+        return await self.vault.get(provider.id, provider.address.origin)
+
+    async def set_key(self, provider, key):
+        """Store a key, or remove it when key is empty."""
+        await self.vault.set(provider.id, provider.address.origin, key.strip())
+
+    async def change_provider(self, provider, name, url):
+        """Apply an edit. A different origin loses its key."""
+        new = address.parse(url)
+        if new.origin != provider.address.origin:
+            await self.set_key(provider, "")
+        provider.name, provider.url = name, new.url
+        self.save()
+
+    async def remove_provider(self, provider):
+        await self.set_key(provider, "")
+        self.settings.providers.remove(provider)
+        for role, choices in self.settings.roles.items():
+            self.settings.roles[role] = [c for c in choices if c.provider != provider.id]
+        self.save()
+
+
+class Vault:
+    """Secret storage through libsecret. Falls back to memory until the app closes."""
+
+    def __init__(self):
+        self.memory = {}  # (provider, origin) -> key, for this run
+        self.saved = True  # False once secret storage has refused a key
+
+    async def get(self, provider, origin):
+        if (provider, origin) in self.memory:
+            return self.memory[provider, origin]
+        try:
+            key = await self._secret("lookup", provider, origin)
+        except _storage_errors():
+            return None
+        if key:
+            self.memory[provider, origin] = key
+        return key
+
+    async def set(self, provider, origin, key):
+        known = (provider, origin) in self.memory
+        self.memory.pop((provider, origin), None)
+        if key:
+            self.memory[provider, origin] = key
+        try:
+            if key:
+                await self._secret("store", provider, origin, key)
+            elif known or await self._secret("lookup", provider, origin):
+                await self._secret("clear", provider, origin)
+            self.saved = True
+        except _storage_errors():
+            self.saved = not key
+
+    async def _secret(self, what, provider, origin, key=None):
+        import gi
+        gi.require_version("Secret", "1")
+        from gi.repository import Secret
+        schema = Secret.Schema.new("io.github.JojoRoro.VoiceSpeed.Key", Secret.SchemaFlags.NONE, {
+            "provider": Secret.SchemaAttributeType.STRING, "origin": Secret.SchemaAttributeType.STRING})
+        attributes = {"provider": provider, "origin": origin}
+        future = asyncio.get_running_loop().create_future()
+        finish = getattr(Secret, f"password_{what}_finish")
+
+        def done(_source, result):
+            if future.done():
+                return
+            try:
+                future.set_result(finish(result))
+            except Exception as error:  # delivered to the waiting caller
+                future.set_exception(error)
+
+        if what == "store":
+            Secret.password_store(schema, attributes, None, "Voice Speed key", key, None, done)
+        else:
+            getattr(Secret, f"password_{what}")(schema, attributes, None, done)
+        # The desktop may show its own dialog to unlock or create a wallet.
+        return await asyncio.wait_for(future, 120)
+
+
+def _storage_errors():
+    from gi.repository import GLib
+    return GLib.Error, TimeoutError, ImportError, ValueError

@@ -1,8 +1,11 @@
 #!/usr/bin/python3 -B
-"""Owner-operated desktop proof. No model, microphone, disk log or network."""
+"""The window, and the session that ties screen, input, models and microphone together."""
 
+import asyncio
 import os
+import secrets
 import sys
+import time
 
 import gi
 
@@ -11,242 +14,689 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from access import APP_ID, inspect_access
-from pad import Pad
-from portal import NAME, PATH, REMOTE, Portal
-from preview import Preview
+import actions
+from agent import Agent, Problem
+from eyes import Eyes
+from hands import Hands
+from models import Client, ModelError
+from portal import Portal
+from store import Store, Vault
+from tasks import spawn
+from voice import Recorder
+
+STATES = {
+    "idle": ("Ready", "object-select-symbolic"),
+    "sharing": ("Waiting for you to share", "video-display-symbolic"),
+    "listening": ("Listening", "audio-input-microphone-symbolic"),
+    "hearing": ("Turning speech into text", "audio-input-microphone-symbolic"),
+    "thinking": ("Thinking", "content-loading-symbolic"),
+    "checking": ("Checking progress", "content-loading-symbolic"),
+    "acting": ("Acting", "input-mouse-symbolic"),
+    "waiting": ("Waiting for your approval", "dialog-question-symbolic"),
+    "asking": ("Waiting for your answer", "dialog-question-symbolic"),
+    "paused": ("Paused", "media-playback-pause-symbolic"),
+    "stopped": ("Stopped", "media-playback-stop-symbolic"),
+}
+MARKS = {"request": "You", "action": "Action", "decision": "Decision", "result": "Result", "say": "Agent",
+         "done": "Finished", "problem": "Problem", "check": "Check", "session": "Session"}
+SCOPES = ("window", "screen")
+PATIENCE = 90  # seconds until a missing answer to an approval counts as no
 
 
-def workspace_size(display):
-    """A private launcher bus and one nested KWin output are both required."""
-    expected = os.environ.get("PROOF_BUS", "")
-    monitors = display.get_monitors()
-    if len(expected) != 32 or monitors.get_n_items() != 1:
-        return None
-    monitor = monitors.get_item(0)
-    if not (monitor.get_connector() or "").startswith("WL-"):
-        return None
-    try:
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        actual, = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus",
-                                "org.freedesktop.DBus", "GetId", None,
-                                GLib.VariantType("(s)"), Gio.DBusCallFlags.NONE,
-                                1000, None).unpack()
-    except GLib.Error:
-        return None
-    if actual == expected:
-        rect = monitor.get_geometry()
-        return rect.width, rect.height
-    return None
+def symbol(char):
+    """The key symbol that keyboard layouts use for a character."""
+    return actions.character(char) if char in "\n\t" else Gdk.unicode_to_keyval(ord(char))
 
 
 class Window(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Desktop proof", default_width=820,
-                         default_height=640)
-        self.portal = self.preview = self.pad = None
-        self.scope = None
-        self.checks = 0
+    def __init__(self, app, store=None, recorder=None):
+        super().__init__(application=app, title="Voice Speed", default_width=460, default_height=640)
+        self.store = store or Store(os.path.join(GLib.get_user_config_dir(), "settings.json"), Vault())
+        self.client = Client(self.store, self.active_model)
+        self.recorder = recorder or Recorder()
         self.access, self.details = inspect_access()
-        self.size = workspace_size(self.get_display())
-        self.get_display().get_monitors().connect("items-changed", self.displays_changed)
-        self.connect("close-request", self.closing)
+        self.portal = self.eyes = self.hands = self.agent = self.task = None
+        self.scope = None  # of the open session
+        self.keys = {}  # shortcut name -> key description
+        self.waiting = None  # future for an answer from the user
+        self.approval = None  # (window, future, code) while an action needs approval
+        self.entries = []  # (time, kind, text), the session log
+        self.past = []  # what earlier tasks in this session did
+        self.talking = None  # task that turns speech into text
+        self.where = ""
+        self._build()
+        self.connect("close-request", self._closing)
+        self.state("idle")
+        if self.store.problem:
+            self.log("problem", self.store.problem)
 
-        layout = Adw.ToolbarView()
-        self.set_content(layout)
+    # Interface
+
+    def _build(self):
         header = Adw.HeaderBar()
-        header.set_title_widget(Adw.WindowTitle(title="Desktop proof", subtitle="Local only · Microphone off"))
-        about = Gtk.Button(icon_name="dialog-information-symbolic", tooltip_text="About this app’s access")
-        about.connect("clicked", self.about)
-        header.pack_start(about)
-        self.cancel = Gtk.Button(label="Stop", sensitive=False, css_classes=["destructive-action"])
-        self.cancel.connect("clicked", lambda *_: self.stop("Stopped by you."))
-        header.pack_end(self.cancel)
-        layout.add_top_bar(header)
+        header.set_title_widget(Adw.WindowTitle(title="Voice Speed"))
+        self.stop_button = Gtk.Button(label="Stop", css_classes=["destructive-action"])
+        self.stop_button.connect("clicked", lambda *_: self.stop("Stopped by you"))
+        header.pack_start(self.stop_button)
+        menu = Gio.Menu()
+        for label, name, handler in (("Save log…", "save-log", self._save_log),
+                                     ("About this app’s access", "access", self._show_access)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", handler)
+            self.add_action(action)
+            menu.append(label, f"win.{name}")
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menu"))
+        settings = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Settings")
+        settings.connect("clicked", self.open_settings)
+        header.pack_end(settings)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=24,
-                       margin_end=24, margin_top=8, margin_bottom=20)
-        layout.set_content(body)
-        self.state = Gtk.Label(xalign=0, css_classes=["title-2"])
-        body.append(self.state)
-        self.info = Gtk.Label(xalign=0, wrap=True)
-        body.append(self.info)
-        self.controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        body.append(self.controls)
-        self.workspace = Gtk.Button(label="Check workspace", css_classes=["pill"])
-        self.workspace.connect("clicked", lambda *_: self.start("monitor"))
-        window = Gtk.Button(label="Share one window", css_classes=["suggested-action", "pill"])
-        window.connect("clicked", lambda *_: self.start("window"))
-        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
-        buttons.append(window)
-        buttons.append(self.workspace)
-        self.controls.append(buttons)
-        self.controls.append(Gtk.Label(
-            label="One window is view only. Keys would go to whichever window has focus.",
-            wrap=True, css_classes=["dim-label"]))
-        self.verified = Gtk.CheckButton(
-            label="I verified both focus states, the sharing indicator and workspace isolation.")
-        self.controls.append(self.verified)
-        self.proof = Gtk.Button(label="Request input for the test pad", halign=Gtk.Align.CENTER,
-                                sensitive=False, css_classes=["pill"])
-        self.proof.connect("clicked", lambda *_: self.start("proof"))
-        self.verified.connect("toggled", lambda b: self.proof.set_sensitive(b.get_active()))
-        self.controls.append(self.proof)
-        self.stack = Gtk.Stack(vexpand=True, css_classes=["card"])
-        self.empty = Adw.StatusPage(icon_name="video-display-symbolic", title="No screen shared",
-                                    description="Your desktop will ask what to share each time.")
-        self.picture = Gtk.Picture(can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN)
+        self.symbol = Gtk.Image(pixel_size=20)
+        self.title_label = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=3)
+        self.detail_label = Gtk.Label(xalign=0, css_classes=["caption", "dim-label"], wrap=True, wrap_mode=2, lines=3,
+                                      ellipsize=3)
+        words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        words.append(self.title_label)
+        words.append(self.detail_label)
+        self.pause_button = Gtk.Button(label="Pause", valign=Gtk.Align.CENTER)
+        self.pause_button.connect("clicked", self._pause_or_resume)
+        status = Gtk.Box(spacing=12, margin_start=16, margin_end=16, margin_top=6, margin_bottom=10)
+        for widget in (self.symbol, words, self.pause_button):
+            status.append(widget)
+
+        self.preview = Gtk.Picture(can_shrink=True, content_fit=Gtk.ContentFit.CONTAIN, height_request=180,
+                                   visible=False, margin_start=16, margin_end=16, margin_bottom=8,
+                                   alternative_text="The window you share")
+        self.empty = Adw.StatusPage(vexpand=True, css_classes=["compact"])
+        self.setup_button = Gtk.Button(label="Set up a model", halign=Gtk.Align.CENTER,
+                                       css_classes=["pill", "suggested-action"])
+        self.setup_button.connect("clicked", self.open_settings)
+        self.empty.set_child(self.setup_button)
+        self.rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["background"])
+        self.scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.rows)
+        self.scroller.get_vadjustment().connect("changed", lambda a: a.set_value(a.get_upper()))
+        self.stack = Gtk.Stack()
         self.stack.add_child(self.empty)
-        self.stack.add_child(self.picture)
-        body.append(self.stack)
-        self.shortcut = Gtk.Label(wrap=True, css_classes=["dim-label"])
-        body.append(self.shortcut)
-        self.idle("Idle")
+        self.stack.add_child(self.scroller)
 
-    def idle(self, state):
-        self.state.set_label(state)
-        self.controls.set_visible(True)
-        self.controls.set_sensitive(self.access)
-        self.cancel.set_sensitive(False)
-        self.workspace.set_visible(bool(self.size))
-        self.verified.set_visible(bool(self.size) and self.checks >= 2)
-        self.proof.set_visible(self.verified.get_visible())
-        self.verified.set_active(False)
-        self.shortcut.set_label("Whole monitor disabled  ·  No pictures saved")
-        if not self.access:
-            self.info.set_label("Unexpected access. Sharing disabled. Open the information page for details.")
-        elif not self.size:
-            self.info.set_label("View only. This version cannot click or type on your normal desktop.")
+        self.scope_choice = Gtk.DropDown.new_from_strings(["One window, look only", "Whole screen, can act"])
+        self.scope_choice.set_tooltip_text("What the agent can see and do")
+        self.scope_choice.set_selected(1 if self.store.settings.whole_screen else 0)
+        self.scope_choice.connect("notify::selected", self._scope_chosen)
+        self.money = Gtk.Label(xalign=1, hexpand=True, css_classes=["caption", "dim-label", "numeric"])
+        options = Gtk.Box(spacing=8)
+        options.append(self.scope_choice)
+        options.append(self.money)
+        self.entry = Gtk.Entry(hexpand=True, placeholder_text="What should I do?", max_length=2000)
+        self.entry.connect("activate", self._submitted)
+        self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text="Talk")
+        self.mic.connect("toggled", self._mic_toggled)
+        self.send = Gtk.Button(label="Start", css_classes=["suggested-action"])
+        self.send.connect("clicked", self._submitted)
+        line = Gtk.Box(spacing=8)
+        for widget in (self.entry, self.mic, self.send):
+            line.append(widget)
+        bottom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=16, margin_end=16,
+                         margin_top=10, margin_bottom=16)
+        bottom.append(options)
+        bottom.append(line)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for widget in (status, self.preview, self.stack):
+            body.append(widget)
+        view = Adw.ToolbarView(content=body)
+        view.add_top_bar(header)
+        view.add_bottom_bar(bottom)
+        self.set_content(view)
+        self._guard(self)
+
+    def _guard(self, window):
+        """While the agent acts, input that reaches our own windows may be its own. Ignore it and pause.
+
+        Stop is the exception. Pressing it is always safe.
+        """
+        events = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+
+        def check(controller, _event):
+            event = controller.get_current_event()
+            if event is None or event.get_event_type() not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.KEY_PRESS):
+                return False
+            if not (self.hands and self.hands.busy):
+                return False
+            if event.get_event_type() == Gdk.EventType.BUTTON_PRESS and window is self:
+                _, x, y = event.get_position()
+                dx, dy = self.get_surface_transform()
+                spot = self.pick(x - dx, y - dy, Gtk.PickFlags.DEFAULT)
+                if spot and (spot is self.stop_button or spot.is_ancestor(self.stop_button)):
+                    return False
+            self.hands.interrupt("The mouse or keyboard reached the Voice Speed window while the agent was acting. "
+                                 "Move this window out of the way.")
+            return True
+
+        events.connect("event", check)
+        window.add_controller(events)
+
+    def refresh(self):
+        """Match buttons and hints to the settings and the session."""
+        running, ready = self.task is not None, bool(self.store.settings.roles["actor"])
+        session = self.portal is not None
+        self.stop_button.set_sensitive(running or session or self.recorder.live or self.talking is not None)
+        self.pause_button.set_visible(running and self.agent is not None)
+        self.scope_choice.set_sensitive(not session and not running)
+        self.setup_button.set_visible(not ready)
+        self.empty.set_title("What should I do?" if ready else "Set up a model first")
+        self.empty.set_icon_name("input-mouse-symbolic" if ready else "emblem-system-symbolic")
+        self.empty.set_description(
+            "Type a request and press Start. Your desktop then asks what to share." if ready else
+            "Choose the AI model that looks at your screen, for example from OpenRouter or LM Studio.")
+        self.stack.set_visible_child(self.scroller if self.entries else self.empty)
+        self.mic.set_visible(bool(self.store.settings.roles["speech"]))
+        self.entry.set_placeholder_text("Your answer" if self.waiting else
+                                        "Add something" if running else "What should I do?")
+        self.send.set_label("Continue" if self.waiting else "Add" if running else "Start")
+        self.send.set_sensitive(self.access and ready)
+
+    def state(self, name, detail=None):
+        self.current = name
+        title, icon = STATES[name]
+        self.title_label.set_label(title)
+        self.symbol.set_from_icon_name(icon)
+        if detail is None:
+            detail = self.where
+        if name in ("idle", "stopped") and not detail:
+            detail = ("Unexpected permissions. Sharing is disabled. See “About this app’s access” in the menu."
+                      if not self.access else "Nothing is shared. The microphone is off.")
+        self.detail_label.set_label(detail)
+        self.pause_button.set_label("Resume" if name == "paused" else "Pause")
+        self.refresh()
+
+    def log(self, kind, text):
+        self.entries.append((time.strftime("%H:%M:%S"), kind, text))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8,
+                      margin_top=5, margin_bottom=5)
+        style = {"problem": "warning", "done": "success", "request": "accent"}.get(kind, "dim-label")
+        box.append(Gtk.Label(label=MARKS[kind], xalign=0, css_classes=["caption-heading", style]))
+        box.append(Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, selectable=True, can_focus=False))
+        self.rows.append(Gtk.ListBoxRow(child=box, activatable=False, focusable=False))
+        self.stack.set_visible_child(self.scroller)
+
+    def spent(self, cost, known, steps):
+        limit = self.store.settings
+        price = f"${cost:.3f}" if known else f"${cost:.3f} + unknown" if cost else "Cost unknown"
+        self.money.set_label(f"{steps} of {limit.max_steps} steps · {price}")
+
+    def active_model(self, role, provider, model):
+        names = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech"}
+        what = "voice" if role == "speech" else "pictures and text"
+        self.where = f"{names[role]}: {model}. Sending {what} to {provider.name} ({provider.address.where})."
+        if role != "speech":
+            self.state(self.current)
+
+    def notify_user(self, title, text, code=None):
+        """A desktop notification. With a code it can answer the approval that waits right now.
+
+        Buttons are safe here: the agent cannot send any input while an approval waits. The code
+        changes every time, so an old notification or another program cannot answer.
+        """
+        if self.is_active() and not code:
+            return
+        notice = Gio.Notification.new(title)
+        notice.set_body(text)
+        if code:
+            notice.set_priority(Gio.NotificationPriority.URGENT)
+            for label, answer in (("Allow once", "yes"), ("Refuse", "no")):
+                notice.add_button_with_target(label, "app.answer", GLib.Variant("s", f"{code} {answer}"))
+        self.get_application().send_notification("attention", notice)
+
+    def answered(self, reply):
+        """A notification button was pressed."""
+        code, _, answer = reply.partition(" ")
+        if self.approval and secrets.compare_digest(code, self.approval[2]) and not self.approval[1].done():
+            self.approval[1].set_result(answer == "yes")
+
+    # Requests
+
+    def _submitted(self, *_):
+        text = self.entry.get_text().strip()
+        if self.submit(text):
+            self.entry.set_text("")
+
+    def submit(self, text):
+        """Use typed or recognised text. Returns False when it was not accepted."""
+        if text.lower().strip(" .!") in ("stop", "stopp"):
+            self.stop("Stopped by you")
+            return True
+        if self.waiting:
+            self.log("request", text or "Continue")
+            self.waiting.set_result(text)
+            return True
+        if not text or not self.access:
+            return False
+        if self.agent and self.task:
+            self.log("request", text)
+            self.agent.tell(text)
+            return True
+        if self.task or not self.store.settings.roles["actor"]:
+            return False
+        self.log("request", text)
+        self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()]))
+        self.refresh()
+        return True
+
+    async def _work(self, goal, scope):
+        """One task from the request to the result. Stopping cancels it at any point."""
+        ending = "idle"
+        try:
+            if not self.portal and not await self._open_session(scope):
+                self.log("session", "Cancelled. Nothing was shared.")
+                return
+            self.agent = Agent(goal, self.client, self.eyes, self.hands, self, self.store.settings, self.past[-6:])
+            self.refresh()
+            result = await self.agent.run()
+            self.past += [f"Earlier task: {goal}", f"Its result: {result}"]
+            self.notify_user("Finished", result)
+        except (Problem, ModelError) as error:
+            self.log("problem", str(error))
+            self.notify_user("The task ended", str(error))
+        finally:
+            if self.task is asyncio.current_task():  # not when stop() already cleaned up
+                self.task = self.agent = None
+                self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
+                self.state(ending)
+
+    async def _open_session(self, scope):
+        settings = self.store.settings
+        if scope == "screen" and not settings.whole_screen:
+            return False
+        if not await self._disclose(scope):
+            return False
+        self.state("sharing", "Choose the shortcuts and what to share in your desktop’s dialogs.")
+        loop = asyncio.get_running_loop()
+        opened = loop.create_future()
+
+        def fail(message):
+            if not opened.done():
+                opened.set_exception(Problem(message))
+
+        self.portal = Portal(fail, self.stop, self._shortcut)
+        portal = self.portal
+        bound = loop.create_future()
+        portal.bind_shortcuts(lambda keys: bound.done() or bound.set_result(keys))
+        try:
+            await asyncio.wait({bound, opened}, return_when=asyncio.FIRST_COMPLETED)
+            if opened.done():
+                opened.result()
+            self.keys = bound.result()
+            if "stop" in self.keys:
+                self.log("session", f"Stop at any time with {self.keys['stop']}."
+                         + (f" Allow a shown action with {self.keys['allow']}." if "allow" in self.keys else "")
+                         + (f" Hold {self.keys['talk']} to talk." if "talk" in self.keys
+                            and settings.roles["speech"] else ""))
+            elif scope == "screen" and not await self._confirm(
+                    "No stop shortcut", "No key is set for stopping the agent. You can only stop it with the Stop "
+                    "button or by ending the sharing.", "Continue anyway"):
+                self._close_session()
+                return False
+
+            def shared(fd, node, properties):
+                if opened.done():
+                    os.close(fd)
+                else:
+                    opened.set_result((fd, node, properties))
+
+            if scope == "screen":
+                portal.watch_lock(lambda: portal.share("screen", shared))
+            else:
+                portal.share("window", shared)
+            fd, node, properties = await opened
+        except Problem:
+            self._close_session()
+            raise
+        self.scope = scope
+        size = properties.get("size")
+        self.eyes = Eyes(fd, node, size, self._picture if scope == "window" else None, self._pointer, self.stop)
+        await self.eyes.start()
+        if self.portal is not portal:  # it could not start and everything is closed again
+            raise asyncio.CancelledError
+        if scope == "screen":
+            if not size:
+                self._close_session()
+                raise Problem("The desktop did not say how large the shared screen is.")
+            self.hands = Hands(lambda method, signature, *values:
+                               portal.send_input(node, method, signature, *values),
+                               size, settings.pointer_speed, settings.typing_delay, symbol)
+        self.log("session", "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
+                 "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
+        return True
+
+    async def _disclose(self, scope):
+        """Before the first use, say what each provider receives. Whole screen warns every time."""
+        settings, lines, new = self.store.settings, [], []
+        for role in ("actor", "planner", "judge"):
+            for choice in settings.roles[role]:
+                provider = self.store.provider(choice.provider)
+                line = f"• {provider.name} ({provider.address.origin}, {provider.address.where})"
+                if line not in lines:
+                    lines.append(line)
+                    new += [f"{provider.address.origin} screenshots"]
+        unknown = [entry for entry in new if entry not in settings.disclosed]
+        if scope == "window" and not unknown:
+            return True
+        text = ("These receive pictures of what you share and your requests:\n" + "\n".join(lines))
+        if scope == "screen":
+            text = ("The agent can see and touch every window and notification on the screen you share. "
+                    "Close private windows first, or share a second monitor.\n\n" + text)
+        if not await self._confirm("Share your whole screen?" if scope == "screen" else "Send pictures to a model?",
+                                   text, "Share"):
+            return False
+        settings.disclosed += unknown
+        self.store.save()
+        return True
+
+    async def _confirm(self, heading, body, yes):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("no", "Cancel")
+        dialog.add_response("yes", yes)
+        dialog.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_close_response("no")
+        dialog.set_default_response("no")
+        answer = asyncio.get_running_loop().create_future()
+        dialog.connect("response", lambda _d, response: answer.done() or answer.set_result(response == "yes"))
+        self.present()
+        dialog.present(self)
+        try:
+            return await answer
+        finally:
+            dialog.force_close()
+
+    def _picture(self, picture):
+        """Preview of a shared window. A shared screen would show itself endlessly."""
+        self.preview.set_paintable(picture.texture())
+        self.preview.set_visible(True)
+
+    def _pointer(self, place):
+        if self.hands:
+            self.hands.seen(place and self.hands.point(*place))
+
+    # What the agent needs from the user
+
+    async def approve(self, text, reasons):
+        """True, False, or None without an answer. Input is impossible while this waits."""
+        answer = asyncio.get_running_loop().create_future()
+        window = Adw.Window(title="Allow this action?", default_width=420, resizable=False,
+                            application=self.get_application())
+        code = secrets.token_hex(16)
+        self.approval = window, answer, code
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20,
+                      margin_top=4, margin_bottom=20)
+        words = Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, css_classes=["title-4"])
+        box.append(Gtk.ScrolledWindow(child=words, propagate_natural_height=True, max_content_height=260,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER))
+        why = "; ".join(reasons)
+        box.append(Gtk.Label(label=why[0].upper() + why[1:] + ".", xalign=0, wrap=True, css_classes=["dim-label"]))
+        hint = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label"])
+        box.append(hint)
+        no = Gtk.Button(label="Refuse", hexpand=True)
+        yes = Gtk.Button(label="Allow once", hexpand=True, sensitive=False, css_classes=["suggested-action"])
+        buttons = Gtk.Box(spacing=8, homogeneous=True)
+        buttons.append(no)
+        buttons.append(yes)
+        box.append(buttons)
+        view = Adw.ToolbarView(content=box)
+        view.add_top_bar(Adw.HeaderBar())
+        window.set_content(view)
+
+        def decide(value):
+            if not answer.done():
+                answer.set_result(value)
+
+        no.connect("clicked", lambda *_: decide(False))
+        yes.connect("clicked", lambda *_: decide(True))
+        window.connect("close-request", lambda *_: decide(False))
+        keys = Gtk.ShortcutController()
+        keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
+                                           Gtk.CallbackAction.new(lambda *_: decide(False) or True)))
+        window.add_controller(keys)
+        window.set_focus(no)
+        window.present()
+        self.notify_user("Allow this action?", f"{text}\n{why[0].upper()}{why[1:]}.", code)
+        shortcut = f" {self.keys['allow']} also allows it." if "allow" in self.keys else ""
+        try:
+            for left in range(PATIENCE, 0, -1):
+                hint.set_label(f"No answer in {left} seconds means no.{shortcut}")
+                done, _ = await asyncio.wait({answer}, timeout=1)
+                if done:
+                    return answer.result()
+                yes.set_sensitive(True)  # a click that was already on its way must not count
+            return None
+        finally:
+            self.approval = None
+            window.destroy()
+            self.get_application().withdraw_notification("attention")
+            # Closing gives the keyboard back to the window that had it before.
+            await asyncio.sleep(.4)
+
+    async def ask(self, question):
+        self.log("say", question)
+        self.state("asking", "Type your answer below, or press Continue.")
+        self.notify_user("The agent has a question", question)
+        return await self._answer()
+
+    async def paused(self, reason):
+        self.log("problem" if reason != "Paused by you." else "session", reason)
+        self.state("paused", reason)
+        self.notify_user("Paused", reason)
+        await self._answer()
+        self.state("thinking")
+
+    async def _answer(self):
+        self.waiting = asyncio.get_running_loop().create_future()
+        self.refresh()
+        try:
+            text = await self.waiting
+        finally:
+            self.waiting = None
+            self.refresh()
+        if self.current == "paused" and text:
+            self.agent.tell(text)
+        return text
+
+    async def more(self, reached):
+        self.state("asking", f"Limit reached: {reached}")
+        self.notify_user("Limit reached", reached)
+        return await self._confirm("Limit reached", f"This task has used {reached}. Continue with the same "
+                                   "limits again? You can change them in the settings.", "Continue")
+
+    def has_focus(self):
+        return self.is_active() or bool(self.approval and self.approval[0].is_active())
+
+    def untypeable(self, text):
+        """The first character that the current keyboard layout cannot produce, or None."""
+        for char in dict.fromkeys(text):
+            found, keys = self.get_display().map_keyval(symbol(char))
+            # Levels beyond AltGr need key sequences that the desktop does not send for us.
+            if not found or not any(key.level <= 3 for key in keys):
+                return f"“{char}”"
+        return None
+
+    # Voice
+
+    def _mic_toggled(self, button):
+        if button.get_active():
+            self._listen()
         else:
-            self.info.set_label(("Share the workspace, then use the stop shortcut while it has focus.",
-                                 "Share again. Focus another desktop window and use the stop shortcut.",
-                                 "Before input, verify the desktop sharing indicator and isolation checklist.")
-                                [min(self.checks, 2)])
+            self._heard()
 
-    def about(self, _button):
-        dialog = Adw.AlertDialog(heading="About this app’s access",
-                                 body=self.details + "\n\nCheck outside the app with\n"
-                                 f"flatpak info --show-permissions {APP_ID}\n\n"
-                                 "Run with --no-a11y-bus. This proof has no provider or microphone.")
+    def _shortcut(self, name, pressed):
+        if name == "allow" and pressed and self.approval and not self.hands.busy:
+            answer = self.approval[1]
+            if not answer.done():
+                answer.set_result(True)
+        elif name == "talk" and self.store.settings.roles["speech"]:
+            self.mic.set_active(pressed)
+
+    def _listen(self):
+        if self.talking or self.recorder.live:
+            return
+        if self.agent:
+            self.agent.pausing = False
+        try:
+            self.recorder.start()
+        except RuntimeError as error:
+            self.log("problem", str(error))
+            self.mic.set_active(False)
+            return
+        self.before = self.current, self.detail_label.get_label()
+        self.state("listening", "The microphone is on.")
+
+    def _heard(self):
+        sound = self.recorder.stop()
+        if self.current == "listening":
+            self.state(*self.before)
+        if sound:
+            self.talking = spawn(self._recognise(sound))
+        self.refresh()
+
+    async def _recognise(self, sound):
+        try:
+            choice = self.store.settings.roles["speech"][0]
+            provider = self.store.provider(choice.provider)
+            entry = f"{provider.address.origin} voice"
+            if entry not in self.store.settings.disclosed:
+                if not await self._confirm("Send your voice?", f"{provider.name} ({provider.address.origin}, "
+                                           f"{provider.address.where}) turns your recordings into text. "
+                                           "They are not saved by this app.", "Send"):
+                    return
+                self.store.settings.disclosed.append(entry)
+                self.store.save()
+            text = (await self.client.transcribe(sound)).strip()
+            if not text:
+                self.log("problem", "No speech was recognised.")
+                return
+            self.entry.set_text(text)  # always shown
+            # Step by step: the user confirms the text with the button. "Stop" always counts.
+            if self.store.settings.mode != "step" or text.lower().strip(" .!") in ("stop", "stopp"):
+                self._submitted()
+        except ModelError as error:
+            self.log("problem", str(error))
+        finally:
+            self.talking = None
+            self.refresh()
+
+    # Stopping
+
+    def _pause_or_resume(self, *_):
+        if self.current == "paused" and self.waiting:
+            self.waiting.set_result("")
+        elif self.agent:
+            self.agent.pausing = True
+            self.detail_label.set_label("Pausing after this step.")
+
+    def stop(self, reason):
+        """End everything now. Input goes first."""
+        if self.hands:
+            self.hands.stop()
+        self.recorder.cancel()
+        self.mic.set_active(False)
+        for task in (self.task, self.talking):
+            if task:
+                task.cancel()
+        self.task = self.agent = self.talking = None
+        active = self.portal is not None
+        self._close_session()
+        self.where = ""
+        self.past = []
+        if active or self.entries:
+            self.log("session", f"{reason.rstrip('.')}. Sharing and input are off.")
+        self.state("stopped")
+
+    def _close_session(self):
+        hands, self.hands = self.hands, None
+        if hands:
+            hands.stop()
+        eyes, self.eyes = self.eyes, None
+        if eyes:
+            eyes.stop()
+        portal, self.portal = self.portal, None
+        if portal:
+            portal.close()
+        self.scope, self.keys = None, {}
+        self.preview.set_visible(False)
+        self.preview.set_paintable(None)
+
+    def _closing(self, *_):
+        self.stop("Closed")
+        self.client.close()
+        self.get_application().quit()
+        return False
+
+    # Settings and menu
+
+    def open_settings(self, *_):
+        from settings_ui import SettingsDialog
+        SettingsDialog(self.store, self.client, self._settings_changed).present(self)
+
+    def _settings_changed(self):
+        settings = self.store.settings
+        if self.hands:
+            self.hands.speed, self.hands.delay = settings.pointer_speed, settings.typing_delay / 1000
+            if not settings.whole_screen:
+                self.stop("Whole-screen control was turned off")
+        if not settings.whole_screen:
+            self.scope_choice.set_selected(0)
+        elif not self.portal and settings.whole_screen != getattr(self, "_whole", False):
+            self.scope_choice.set_selected(1)
+        self._whole = settings.whole_screen
+        self.refresh()
+
+    def _scope_chosen(self, *_):
+        if self.scope_choice.get_selected() == 1 and not self.store.settings.whole_screen:
+            self.scope_choice.set_selected(0)
+            dialog = Adw.AlertDialog(heading="Whole-screen control is off",
+                                     body="Turn it on in Settings, under Control. The agent can then see and touch "
+                                          "everything on the screen you share.")
+            dialog.add_response("ok", "Close")
+            dialog.add_response("open", "Open settings")
+            dialog.connect("response", lambda _d, answer: answer == "open" and self.open_settings())
+            dialog.present(self)
+
+    def _save_log(self, *_):
+        dialog = Gtk.FileDialog(title="Save log", initial_name="voice-speed-log.txt")
+        text = "".join(f"{when}  {MARKS[kind]}: {words}\n" for when, kind, words in self.entries)
+
+        def chosen(_dialog, result):
+            try:
+                file = dialog.save_finish(result)
+                file.replace_contents(text.encode(), None, False, Gio.FileCreateFlags.PRIVATE, None)
+            except GLib.Error as error:
+                if not error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.log("problem", "The log could not be saved.")
+
+        dialog.save(self, None, chosen)
+
+    def _show_access(self, *_):
+        dialog = Adw.AlertDialog(
+            heading="About this app’s access",
+            body=f"{self.details}\n\nThe network reaches the providers you set up. Sound is only for the microphone "
+                 "while you talk. Your screen, mouse and keyboard are only available while you share them, and you "
+                 "are asked every time.\n\nCheck from outside the app with\n"
+                 f"flatpak info --show-permissions {APP_ID}")
         dialog.add_response("ok", "Close")
         dialog.present(self)
 
-    def displays_changed(self, *_):
-        self.size = None
-        self.stop("Display configuration changed. Restart to check again.")
 
-    def start(self, scope):
-        if self.portal or not self.access:
-            return
-        if scope != "window" and (not self.size or workspace_size(self.get_display()) != self.size):
-            self.stop("Cannot verify the workspace.")
-            return
-        if scope == "proof" and (self.checks < 2 or not self.verified.get_active()):
-            return
-        self.scope = scope
-        self.controls.set_visible(False)
-        self.cancel.set_sensitive(True)
-        self.state.set_label("Waiting for approval")
-        self.info.set_label("Assign a global stop shortcut to continue.")
-        try:
-            self.portal = Portal(self.stop, self.stop)
-            self.portal.bind_stop(self.bound)
-        except GLib.Error:
-            self.stop("Cannot reach the desktop portal. No sharing started.")
-
-    def bound(self, trigger):
-        self.trigger = trigger
-        self.shortcut.set_label(f"Stop with {trigger}")
-        self.info.set_label("Choose one source in the desktop sharing dialog.")
-        if self.scope == "proof":
-            self.portal.watch_lock(lambda: self.portal.share("proof", self.shared))
-        else:
-            self.portal.share(self.scope, self.shared)
-
-    def shared(self, fd, node, properties):
-        if self.scope != "window" and tuple(properties.get("size", ())) != self.size:
-            os.close(fd)
-            self.stop("Shared monitor size does not match the workspace.")
-            return
-        self.node = node
-        self.preview = Preview(fd, node, self.frame, self.stop)
-        self.preview.start()
-
-    def frame(self, texture):
-        if self.stack.get_visible_child() != self.picture:
-            self.stack.set_visible_child(self.picture)
-            if self.scope == "proof":
-                self.state.set_label("Waiting for a point")
-                self.info.set_label("The test targets a fullscreen pad. Stop if focus changes.")
-                self.pad = Pad(self, self.size, self.trigger, self.send, self.stop)
-            else:
-                self.state.set_label("Viewing only")
-                self.info.set_label("No input requested. Use Stop or the desktop sharing indicator.")
-        if self.pad:
-            self.pad.frame(texture)
-        else:
-            self.picture.set_paintable(texture)
-
-    def send(self, action, value):
-        """Only the fixed trial can call this. Queue down and up together."""
-        portal = self.portal
-        if not (self.scope == "proof" and self.pad and self.pad.trial.active
-                and portal and portal.input_session):
-            return
-        session = portal.input_session
-
-        def finished(bus, result):
-            try:
-                bus.call_finish(result)
-            except GLib.Error:
-                if self.portal is portal:
-                    self.stop("The desktop rejected the input check.")
-
-        def notify(method, signature, *args):
-            portal.connection.call(NAME, PATH, REMOTE, method,
-                                   GLib.Variant(signature, (session, {}, *args)), None,
-                                   Gio.DBusCallFlags.NONE, 1000, None, finished)
-
-        if action == "move" and all(0 <= v < limit for v, limit in zip(value, self.size, strict=True)):
-            notify("NotifyPointerMotionAbsolute", "(oa{sv}udd)", self.node, *value)
-        elif action == "click":
-            for state in (1, 0):
-                notify("NotifyPointerButton", "(oa{sv}iu)", 0x110, state)
-        elif action == "key" and value in ("t", "e", "s"):
-            for state in (1, 0):
-                notify("NotifyKeyboardKeysym", "(oa{sv}iu)", ord(value), state)
-        else:
-            self.stop("Invalid test action.")
-
-    def stop(self, reason):
-        portal, self.portal = self.portal, None
-        pad, self.pad = self.pad, None
-        if pad:
-            pad.trial.cancel()
-            pad.destroy()
-        if portal:
-            portal.close()
-        if self.preview:
-            if (self.scope == "monitor" and reason == "Stop shortcut pressed"
-                    and self.stack.get_visible_child() == self.picture):
-                self.checks += 1
-            self.preview.stop()
-            self.preview = None
-        self.picture.set_paintable(None)
-        self.stack.set_visible_child(self.empty)
-        self.scope = None
-        self.idle("Stopped")
-        self.info.set_label(reason + "  " + self.info.get_label())
-
-    def closing(self, *_):
-        self.stop("Closed.")
-        return False
+def prepare(app):
+    answer = Gio.SimpleAction.new("answer", GLib.VariantType("s"))
+    answer.connect("activate", lambda _a, value: [
+        w.answered(value.get_string()) for w in app.get_windows() if isinstance(w, Window)])
+    app.add_action(answer)
 
 
-def activate(app):
-    Window(app).present()
+def main():
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", lambda a: (a.get_windows() or [Window(a)])[0].present())
+    prepare(app)
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":
-    app = Adw.Application(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
-    app.connect("activate", activate)
-    sys.exit(app.run(sys.argv))
+    sys.exit(main())

@@ -1,0 +1,71 @@
+import types
+import unittest
+
+from vision import THUMB, Loops, cells, changed
+
+BLANK = bytes(THUMB[0] * THUMB[1])
+
+
+def view(*squares):
+    """A thumbnail with bright cells."""
+    data = bytearray(BLANK)
+    for column, row in squares:
+        for y in range(row * 10, row * 10 + 10):
+            start = y * THUMB[0] + column * 10
+            data[start:start + 10] = b"\xff" * 10
+    return bytes(data)
+
+
+def action(name, kind="click", text=None):
+    return types.SimpleNamespace(key=(kind, name), kind=kind, text=text)
+
+
+class VisionTests(unittest.TestCase):
+    def test_cells(self):
+        self.assertEqual(cells(BLANK, view((3, 4), (31, 17))), {(3, 4), (31, 17)})
+        self.assertEqual(cells(BLANK, bytes([15]) * len(BLANK)), set())
+
+    def test_changed(self):
+        dark, light = bytes(400), bytes([0, 200, 0, 0]) * 100
+        self.assertEqual((changed(dark, dark), changed(dark, light)), (0, 1))
+        self.assertEqual(changed(dark, light[:200]), 1)  # different sizes cannot be compared
+        self.assertEqual(changed(dark, light[:100] + dark[100:]), .25)
+
+
+class LoopTests(unittest.TestCase):
+    def setUp(self):
+        self.loops = Loops()
+
+    def test_same_action_without_effect(self):
+        self.assertIsNone(self.loops.step(action("a"), BLANK, False))
+        self.assertIn("no visible effect", self.loops.step(action("a"), BLANK, False))
+
+    def test_repeating_with_progress_is_fine(self):
+        for n in range(8):
+            self.assertIsNone(self.loops.step(action("next"), view((n, 1)), True))
+
+    def test_going_back_and_forth(self):
+        steps = [self.loops.step(action(name), view(square), True)
+                 for name, square in (("a", (1, 1)), ("b", (2, 2))) * 2]
+        self.assertEqual(steps[:3], [None] * 3)
+        self.assertIn("same 2 actions", steps[3])
+
+    def test_a_video_does_not_hide_a_loop(self):
+        self.loops.moving = {(5, 5)}
+        self.loops.step(action("a"), view((5, 5)), False)
+        self.assertTrue(self.loops.step(action("a"), BLANK, False))
+
+    def test_typed_twice(self):
+        self.loops.step(action("t", "type", "hello"), view((1, 1)), True)
+        self.assertIn("typed twice", self.loops.step(action("t", "type", "hello"), view((2, 1)), True))
+
+    def test_rejections_and_done(self):
+        self.assertEqual([bool(self.loops.reject()) for _ in range(3)], [False, False, True])
+        self.loops.step(action("a"), BLANK, False)
+        self.assertTrue(self.loops.done())
+        self.loops.step(action("b"), BLANK, True)
+        self.assertIsNone(self.loops.done())
+
+
+if __name__ == "__main__":
+    unittest.main()
