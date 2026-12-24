@@ -31,7 +31,8 @@ def permissions(text, environ, a11y_socket):
 def inspect_access():
     try:
         runtime = Path(os.environ["XDG_RUNTIME_DIR"])
-        return permissions(Path("/.flatpak-info").read_text(), os.environ,
-                           (runtime / "at-spi/bus").exists() or (runtime / "at-spi-bus").exists())
+        a11y = (Path("/run/flatpak/at-spi-bus").exists()
+                or any(runtime.glob("at-spi*")))
+        return permissions(Path("/.flatpak-info").read_text(), os.environ, a11y)
     except (OSError, KeyError, ValueError, configparser.Error):
         return False, "Cannot verify Flatpak access. Sharing is disabled."

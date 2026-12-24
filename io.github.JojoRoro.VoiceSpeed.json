@@ -1,0 +1,19 @@
+{
+  "id": "io.github.JojoRoro.VoiceSpeed",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "50",
+  "sdk": "org.gnome.Platform",
+  "command": "voice-speed",
+  "finish-args": ["--socket=wayland"],
+  "modules": [
+    {
+      "name": "voice-speed",
+      "buildsystem": "simple",
+      "build-commands": [
+        "install -Dm755 main.py /app/bin/voice-speed",
+        "install -m644 access.py portal.py pad.py preview.py proof.py /app/bin/"
+      ],
+      "sources": [{"type": "dir", "path": "src"}]
+    }
+  ]
+}
