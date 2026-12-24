@@ -1,0 +1,4 @@
+/SPEC.md
+/.build/
+__pycache__/
+*.pyc
