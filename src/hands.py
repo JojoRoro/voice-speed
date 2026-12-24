@@ -81,6 +81,8 @@ class Hands:
             self._path.popleft()
         for n, (_, position) in enumerate(self._path):
             if dist(place, position) <= NEAR:
+                while n + 1 < len(self._path) and dist(place, self._path[n + 1][1]) <= dist(place, self._path[n][1]):
+                    n += 1  # the closest one is where the pointer was
                 for _ in range(n):
                     self._path.popleft()
                 return
@@ -141,9 +143,10 @@ class Hands:
             t = n / steps
             t = t * t * (3 - 2 * t)  # ease in and out
             position = tuple(a + (b - a) * t for a, b in zip(start, target))
-            self._event("NotifyPointerMotionAbsolute", "dd", *position)
-            self.position = position
+            self._check()
+            self.position = position  # before sending, so that no report of it can come as a surprise
             self._path.append((monotonic(), position))
+            self._event("NotifyPointerMotionAbsolute", "dd", *position)
             await self._sleep(STEP)
 
     async def click(self, button=LEFT, count=1):
@@ -163,7 +166,7 @@ class Hands:
             await self.travel(target)
             await self._sleep(.25)
             for _ in range(20):
-                if self.shown is None or dist(self.shown, target) <= NEAR:
+                if self.shown and dist(self.shown, target) <= NEAR:  # hidden or on another screen is no proof
                     break
                 await self._sleep(.03)
             else:

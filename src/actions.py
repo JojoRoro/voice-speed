@@ -102,7 +102,8 @@ def parse(text):
     if not isinstance(kind, str) or kind not in FIELDS:
         raise Rejected("Unknown action.")
     required, optional = FIELDS[kind]
-    risk, note = raw.pop("risk", "unsure"), raw.pop("note", "")
+    # Saying nothing about the risk is fine for moving and scrolling, and counts as unsure for the rest.
+    risk, note = raw.pop("risk", "none" if kind in ("move", "scroll") else "unsure"), raw.pop("note", "")
     if not isinstance(risk, str) or risk not in RISKS:
         raise Rejected("Unknown risk.")
     if not isinstance(note, str) or len(note) > 400:
@@ -115,6 +116,8 @@ def parse(text):
         raise Rejected("x and y belong together.")
     for name, value in raw.items():
         _check(kind, name, value)
+        if name in ("x", "y", "to_x", "to_y"):
+            raw[name] = round(value, 1)  # what the user reads is exactly what is used
     if kind == "scroll":
         raw.setdefault("amount", 5)
     if kind == "key":
@@ -303,8 +306,7 @@ def must_ask(action):
             reasons.append("Space can press the selected button")
         if looks_like_command(action.text):
             reasons.append("the text looks like a command")
-    # Saying nothing about the risk is fine for moving and scrolling, and counts as unsure for the rest.
-    if action.kind in INPUT and action.risk not in ("none", "unsure" if action.kind in ("move", "scroll") else ""):
+    if action.kind in INPUT and action.risk != "none":
         reasons.append(f"it may {RISKS[action.risk]}")
     return reasons
 

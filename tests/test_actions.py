@@ -19,7 +19,7 @@ class ParsingTests(unittest.TestCase):
         for kind, (required, _) in FIELDS.items():
             action = make(action=kind, **{name: values[name] for name in required})
             self.assertEqual(action.kind, kind)
-            self.assertEqual(action.risk, "unsure")
+            self.assertEqual(action.risk, "none" if kind in ("move", "scroll") else "unsure")
             self.assertTrue(describe(action))
 
     def test_one_fence_is_fine(self):
@@ -71,6 +71,11 @@ class ApprovalTests(unittest.TestCase):
     def test_a_named_risk_counts_for_every_input(self):
         for action in (dict(action="scroll", x=1, y=1, direction="down"), dict(action="move", x=1, y=1, target="OK")):
             self.assertTrue(must_ask(make(**action, risk="pay")))
+            self.assertTrue(must_ask(make(**action, risk="unsure")))
+            self.assertFalse(must_ask(make(**action)))
+
+    def test_what_is_shown_is_what_is_used(self):
+        self.assertEqual((click(x=499.9999, y=500.0401).x, click(x=1, y=500.0401).y), (500, 500))
 
     def test_the_model_can_only_add_approvals(self):
         self.assertTrue(must_ask(click(risk="pay")))

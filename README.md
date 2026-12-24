@@ -40,7 +40,7 @@ To keep the window visible, open its menu with Alt+F3 and choose **More Actions 
 - **Stop** with the button, Meta+Shift+Backspace (you can change the key when your desktop asks), your desktop's sharing indicator, or by closing the app. Stopping ends sharing, input and the microphone.
 - **Take over** by moving the mouse. The agent pauses until you press Continue.
 - **Approve.** Risky actions wait for you, with a picture of the target. These include Enter, shortcuts, commands, and anything that may send, buy or delete something. No answer within 90 seconds means no. Your voice never counts as approval.
-- **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50. You can change these.
+- **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. You can change these.
 - **Log.** Every step is listed in the window. It stays in memory unless you save it.
 
 ## Limits

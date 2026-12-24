@@ -387,26 +387,36 @@ class Client:
         local = _destination(self.store.provider(choices[0].provider)).where == address.HERE
         return not local or settings.remote_backup[role] is True or _destination(provider).where == address.HERE
 
+    def _choices(self, role):
+        """(choice, provider, identity) in the current order.
+
+        The providers are copies. They keep each destination fixed, even while a screenshot is built or a key is unlocked.
+        """
+        for choice in list(self.store.settings.roles[role]):
+            provider = replace(self.store.provider(choice.provider))
+            yield choice, provider, (provider.id, _destination(provider).url, choice.model)
+
     async def _try_choices(self, role, attempt):
-        settings = self.store.settings
-        # Copies keep each destination fixed, even while a screenshot is built or a key is unlocked.
-        choices = [(choice, replace(self.store.provider(choice.provider))) for choice in settings.roles[role]]
-        if not choices:
+        if not self.store.settings.roles[role]:
             raise ModelError("No model is set up for this job.")
-        tried = []
+        seen, tried = set(), []
         last = ModelError("No model could be used.")
         # With nothing else left, waiting out a cooldown would only delay the user.
-        resting = all(self._resting(c, p) for c, p in choices if self._usable(role, c, p))
-        for index, (choice, provider) in enumerate(choices):
-            target = _destination(provider)
-            if not self._usable(role, choice, provider) or (self._resting(choice, provider) and not resting):
-                continue
+        resting = all(self._resting(c, p) for c, p, _ in self._choices(role) if self._usable(role, c, p))
+        while True:
+            # Look at the list anew every time, because the user may have changed it meanwhile.
+            for index, (choice, provider, identity) in enumerate(self._choices(role)):
+                if (identity not in seen and self._usable(role, choice, provider)
+                        and (resting or not self._resting(choice, provider))):
+                    break
+            else:
+                break
+            seen.add(identity)
             if self.consent and not await self.consent(role, provider):
                 last = ModelError(f"You did not allow sending to {provider.name}.")
                 continue
             if not self._usable(role, choice, provider):
                 continue
-            identity = (provider.id, target.url, choice.model)
             tried.append(f"{provider.name} ({choice.model})")
             self.on_active(role, provider, choice.model)
             try:

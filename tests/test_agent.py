@@ -23,19 +23,20 @@ class ModelError(Exception):
 class Picture:
     width, height, black = 1000, 1000, False
 
-    def __init__(self, number, window=0, button=b"\0\0\0\0" * 100):
-        self.number, self.window, self.button = number, window, button
+    def __init__(self, number, window=0, button=b"\0\0\0\0" * 100, letters=b"\0\0\0\0" * 100, part=.5):
+        self.number, self.window, self.button, self.letters, self.part = number, window, button, letters, part
 
     def thumb(self):
         data = bytearray(BLACK)
-        data[len(data) // 2:] = bytes([self.window]) * (len(data) // 2)  # brightness of the lower half
+        size = int(THUMB[1] * self.part) * THUMB[0]
+        data[len(data) - size:] = bytes([self.window]) * size  # brightness of the lower part
         for y in range(10):  # a cell that differs for every picture number
             start = (self.number // 32 % 18 * 10 + y) * THUMB[0] + self.number % 32 * 10
             data[start:start + 10] = b"\xff" * 10
         return bytes(data)
 
     def patch(self, x, y, width, height):
-        return self.button if height == 40 else bytes([0, 0, 0, 0]) * 100
+        return {40: self.button, 20: self.letters}.get(height, bytes([0, 0, 0, 0]) * 100)
 
     def jpeg(self, longest=1600):
         return b"picture %d" % self.number
@@ -75,6 +76,7 @@ class World:
         kind = method.removeprefix("Notify")
         if kind == "PointerMotionAbsolute":
             self.pointer = values
+            self.hands.seen(values)
         else:
             self.events.append((kind, *values))
             if not self.dead:
@@ -200,15 +202,17 @@ class ActingTests(unittest.TestCase):
 
     def test_another_button_at_the_target(self):
         """It is too small to change much of the surroundings."""
-        world = World(click(), DONE)
+        pattern = b"\0\0\0\0\0\xff\0\0" * 50
+        for part in ("button", "letters"):
+            world = World(click(), DONE)
 
-        def replace(_kind):
-            if world.pointer == (300, 400):
-                world.latest = Picture(0, button=b"\0\0\0\0\0\xff\0\0" * 50)
-        world.on_event = replace
-        world.run()
-        self.assertEqual(world.events, [])
-        self.assertIn("changed at the target", world.logged("result")[0])
+            def replace(_kind):
+                if world.pointer == (300, 400):
+                    world.latest = Picture(0, **{part: pattern})
+            world.on_event = replace
+            world.run()
+            self.assertEqual(world.events, [], part)
+            self.assertIn("changed at the target", world.logged("result")[0])
 
     KEY = {"action": "key", "keys": ["a"], "risk": "none"}
 
@@ -229,6 +233,60 @@ class ActingTests(unittest.TestCase):
         world.run()
         self.assertEqual(len(world.events), 2)
 
+    def test_a_slow_video_does_not_block_keys_for_long(self):
+        """Its cells change too rarely to be noticed at once."""
+        for interval in (.3, .5, .8, 1.3):
+            world = World(*[self.KEY] * 6, DONE)
+            ask = world.ask
+
+            def show(_seconds=0):
+                world.latest = Picture(world.latest.number, window=50 * (int(world.now / interval) % 5))
+
+            async def slow_model(role, build=None):
+                reply = await ask(role, build)
+                await world.sleep(2.1)
+                return reply
+            world.on_sleep, world.agent.client = show, types.SimpleNamespace(ask=slow_model)
+            world.run()
+            refused = sum("Check which window" in result for result in world.logged("result"))
+            self.assertLessEqual(refused, 2, interval)
+            self.assertGreaterEqual(len(world.events), 2 * 4, interval)
+
+    def test_asks_when_everything_moves(self):
+        """Then another window could open unnoticed."""
+        for action in (self.KEY, {"action": "type", "text": "a", "x": 1, "y": 1, "risk": "none"}):
+            world = World(action, DONE)
+            world.on_sleep = lambda _seconds: setattr(
+                world, "latest", Picture(0, window=255 - world.latest.window, part=1))
+            world.decisions = [False]
+            world.run()
+            self.assertEqual(world.events, [])
+            self.assertIn("keeps moving", world.approvals[0][1][0])
+
+    def test_a_mostly_moving_screen_still_shows_another_window(self):
+        world = World(self.KEY, DONE)
+
+        def play(seconds):
+            shade = 255 - world.latest.window
+            world.latest = Picture(0, window=shade, part=1 if seconds == .35 else .7)
+        world.on_sleep = play
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("Check which window", world.logged("result")[0])
+
+    def test_another_window_around_a_line_break(self):
+        """A line break inside a text is the same as Enter, and what follows needs the same window."""
+        for text, expected in (("test\n", 4), ("a\nb", 2)):
+            world = World({"action": "type", "text": text, "risk": "none"}, DONE)
+
+            def open_window(seconds):
+                if seconds == .2 and len(world.events) == 2 * expected:
+                    world.latest = Picture(world.latest.number, window=255, part=.34)
+            world.on_sleep = open_window
+            world.run()
+            self.assertEqual(len(world.events), 2 * expected, repr(text))
+            self.assertIn("up to a line break", world.logged("result")[0])
+
     def test_another_window_right_before_enter(self):
         world = World({"action": "type", "text": "rm notes", "enter": True, "risk": "none"}, DONE)
 
@@ -238,7 +296,7 @@ class ActingTests(unittest.TestCase):
         world.on_sleep = open_window
         world.run()
         self.assertEqual(len(world.events), 2 * len("rm notes"))
-        self.assertIn("Enter was not pressed", world.logged("result")[0])
+        self.assertIn("up to a line break", world.logged("result")[0])
 
     def test_the_mouse_moves_before_a_key(self):
         world = World(self.KEY, DONE)
@@ -266,7 +324,7 @@ class ActingTests(unittest.TestCase):
 
     def test_a_dialog_while_typing(self):
         world = World({"action": "type", "text": "a" * 40, "risk": "none"}, DONE)
-        shares = iter([0, 0, .9])
+        shares = iter([0, 0, 0, .9])
         with patch.object(Agent, "_share", lambda *_: next(shares, 0)):
             world.run()
         self.assertEqual(len(world.events), 2 * 24)

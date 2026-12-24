@@ -19,9 +19,10 @@ import prompts
 from vision import CELLS, Loops, cells, changed, replaced
 
 VERDICTS = ("progress", "stuck", "done", "not done", "risky")
-# Shares of the screen that changed: before a key, before the Enter after a text, and while typing.
-# Suggestions often open while typing, so that needs more to count as another window.
-SOME, MUCH, MOST = .04, .25, .4
+# Shares of the screen that changed. FEW counts while the model thinks. SOME counts from then until a key,
+# because our own window shows its state in that time. MUCH counts before Enter and MOST while typing,
+# where suggestions often open.
+FEW, SOME, MUCH, MOST = .04, .1, .25, .4
 
 
 class Said(str):
@@ -39,6 +40,9 @@ class Agent:
         self.notes = list(past)  # what the model is told about the past
         self.loops = Loops()
         self.restless = set()  # cells that changed by themselves before the model decided, such as a video
+        self.ours = set()  # cells where our own window showed the last step
+        self.drift, self.mark = set(), None  # what changed while the last action waited, and the picture after that
+        self.replied = None  # the picture when the model's reply arrived
         self.steps = self.good = self.stage = self.refused = self.unproven = 0
         self.cost, self.cost_known = 0.0, True
         self.started, self.waited = clock(), 0.0
@@ -89,6 +93,8 @@ class Agent:
     async def _ask(self, role, build):
         self.ui.state("thinking" if role == "actor" else "checking")
         reply = await self.client.ask(role, build)
+        if role == "actor":
+            self.replied = self._look()
         if reply.cost is None:
             self.cost_known = False
         else:
@@ -115,12 +121,16 @@ class Agent:
     async def _changing(self):
         """Cells that change twice in a row without us. A window that opens only changes them once."""
         first = self._look()
-        await self.sleep(.15)
-        second = self._look()
-        if second is first:
-            return set()
-        await self.sleep(.15)
-        return cells(first.thumb(), second.thumb()) & cells(second.thumb(), self._look().thumb())
+        await self.sleep(.15)  # our own window redraws now, see main.Window.log
+        second = third = self._look()
+        self.ours = cells(first.thumb(), second.thumb())
+        if self.ours:
+            await self.sleep(.15)
+            third = self._look()
+        again = self.ours & cells(second.thumb(), third.thumb())
+        if self.mark:  # slower movement: it changed while the last action waited, and it did before or does since
+            again |= self.drift & (self.restless | cells(self.mark.thumb(), third.thumb()))
+        return again
 
     def _story(self):
         recent = len(self.notes) - 20
@@ -253,6 +263,8 @@ class Agent:
         reasons = must_ask(action)
         if self.warning:
             reasons.append(f"the judge warns: {self.warning}")
+        if action.kind in ("type", "key") and len(self.restless) > CELLS / 2:
+            reasons.append("so much of the screen keeps moving that another window could go unnoticed")
         if self.settings.mode == "step" and not reasons:
             reasons.append("you chose to approve every action")
         if not reasons:
@@ -315,16 +327,19 @@ class Agent:
         if points:
             now, before = await self._reach(a.x, a.y)
             # Now buttons may light up under the pointer, so look wider, and at the pattern close by.
-            if differs(much, 300, 200) or differs(replaced, 100, 40):
+            if differs(much, 300, 200) or differs(replaced, 100, 40) or differs(replaced, 48, 20):
                 return changed_note
         else:
             await self.sleep(.35)
             before = self._look()
         # Whatever changed while nothing was pressed is not an effect of this action.
-        self.loops.moving = cells(now.thumb(), before.thumb()) | self.restless
+        self.loops.moving = cells(now.thumb(), before.thumb()) | self.restless | self.ours
+        self.drift = cells(self.seen.thumb(), self.replied.thumb()) | cells(self.replied.thumb(), before.thumb())
+        self.mark = before
         if a.kind == "move":
             return before, None
-        if not points and self._share(self.seen, before) > SOME:
+        if not points and (self._share(self.seen, self.replied) > FEW or self._share(self.replied, before) > SOME):
+            await self.sleep(1)  # let it settle, or show that it keeps moving
             return None, "Not done: the screen changed since the last picture. Check which window is active."
         if self._reached(self.steps - 1):
             return None, "Not done: a limit was reached first."
@@ -344,28 +359,33 @@ class Agent:
                 await self.sleep(.3)
                 if self.ui.has_focus():
                     return None, "Not done: the click reached the Voice Speed window. Do not use that window."
-            empty = self._look()
-            await self._type(a.text)
-            if a.enter:
-                await self.sleep(.2)
-                if self._share(empty, self._look()) > MUCH:
-                    return None, ("The text was typed, but Enter was not pressed, because much of the screen changed. "
-                                  "Check the newest picture first.")
-                await hands.press(["enter"])
+            if not await self._type(a.text + ("\n" if a.enter else "")):
+                return None, ("Typed only up to a line break, because much of the screen changed. "
+                              "Check the newest picture before you go on.")
         elif a.kind == "key":
             await hands.press(a.keys)
         return before, None
 
     async def _type(self, text):
-        for part in re.findall(r"\n|[^\n]{1,12}", text):  # a line break can do as much as Enter
+        """False when it ended early at a line break. That is the same as Enter, which can do anything."""
+        parts = re.findall(r"\n|[^\n]{1,12}", text)
+        line = self._look()  # the screen when this line began, or right before the last line break
+        for n, part in enumerate(parts):
+            if "\n" in parts[max(n - 1, 0):n + 1]:  # before and after each line break
+                await self.sleep(.2)
+                if self._share(line, self._look()) > MUCH:
+                    return False
+                line = self._look()
             before = self._look()
             await self.hands.type(part)
-            if self._share(before, self._look()) > MOST:
+            if part != "\n" and self._share(before, self._look()) > MOST:
                 raise TakenOver("Much of the screen changed while typing, so the text could land in the wrong place.")
+        return True
 
     def _share(self, before, after):
-        """Share of the screen that differs, without what moves by itself."""
-        return len(cells(before.thumb(), after.thumb()) - self.restless) / CELLS
+        """Share of the calm part of the screen that differs."""
+        calm = max(CELLS - len(self.restless), CELLS / 2)
+        return len(cells(before.thumb(), after.thumb()) - self.restless) / calm
 
     async def _reach(self, x, y):
         """Move to the target, prove that the pointer is there, and pause before any click.

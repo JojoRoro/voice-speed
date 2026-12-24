@@ -77,6 +77,7 @@ class Window(Adw.ApplicationWindow):
         self.waiting = None  # future for an answer from the user
         self.approval = None  # Approval while an action needs one
         self.entries = []  # (time, kind, text), the session log
+        self.unshown = []  # (kind, text) of entries without a row yet
         self.past = []  # what earlier tasks in this session did
         self.talking = None  # task that turns speech into text
         self.turn = 0  # counts up whenever a spoken answer would mean something else
@@ -109,8 +110,9 @@ class Window(Adw.ApplicationWindow):
 
         self.symbol = Gtk.Image(pixel_size=20)
         self.title_label = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=3)
-        self.detail_label = Gtk.Label(xalign=0, css_classes=["caption", "dim-label"], wrap=True, wrap_mode=2, lines=3,
-                                      ellipsize=3)
+        # Always two lines high, so that a longer text does not move everything below it.
+        self.detail_label = Gtk.Label(xalign=0, yalign=0, css_classes=["caption", "dim-label"], wrap=True, wrap_mode=2,
+                                      lines=2, ellipsize=3, height_request=34)
         words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
         words.append(self.title_label)
         words.append(self.detail_label)
@@ -223,11 +225,28 @@ class Window(Adw.ApplicationWindow):
             detail = ("Unexpected permissions. Sharing is disabled. See “About this app’s access” in the menu."
                       if not self.access else "Nothing is shared. The microphone is off.")
         self.detail_label.set_label(detail)
+        self.detail_label.set_tooltip_text(detail)
+        if name not in ("waiting", "acting"):
+            self._show_rows()
         self.pause_button.set_label("Resume" if name == "paused" else "Pause")
         self.refresh()
 
     def log(self, kind, text):
+        """Add to the session log.
+
+        While the agent decides and acts, new rows wait for the next state. Otherwise this window
+        would change the screen that the agent compares, and it would hold back its own keys.
+        """
         self.entries.append((time.strftime("%H:%M:%S"), kind, text))
+        self.unshown.append((kind, text))
+        if not self.agent:
+            self._show_rows()
+
+    def _show_rows(self):
+        while self.unshown:
+            self._add_row(*self.unshown.pop(0))
+
+    def _add_row(self, kind, text):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8,
                       margin_top=5, margin_bottom=5)
         style = {"problem": "warning", "done": "success", "request": "accent"}.get(kind, "dim-label")
@@ -652,12 +671,12 @@ class Window(Adw.ApplicationWindow):
         active = self.portal is not None
         self._close_session()
         self.where = ""
-        self.past = []
         if active or self.entries:
             self.log("session", f"{reason.rstrip('.')}. Sharing and input are off.")
         self.state("stopped")
 
     def _close_session(self):
+        """End sharing, input and recording, and forget what was done with them."""
         hands, self.hands = self.hands, None
         if hands:
             hands.stop()
@@ -667,6 +686,9 @@ class Window(Adw.ApplicationWindow):
         portal, self.portal = self.portal, None
         if portal:
             portal.close()
+        self.recorder.cancel()  # without the portal, letting go of the talk key would go unnoticed
+        self.mic.set_active(False)
+        self.past = []  # the next session may use another provider
         self.scope, self.keys = None, {}
         self.preview.set_visible(False)
         self.preview.set_paintable(None)

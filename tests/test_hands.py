@@ -20,10 +20,13 @@ class HandsTests(unittest.TestCase):
         self.hands = Hands(self.send, (1000, 500), 900, 40, sleep=soon)
         self.loop = asyncio.SelectorEventLoop()
         self.addCleanup(self.loop.close)
+        self.prompt = True  # the desktop reports each movement at once
         self.after = None  # (number of events, what then happens)
 
     def send(self, method, signature, *values):
         self.sent.append((method.removeprefix("Notify"), *values))
+        if "Motion" in method and self.prompt:
+            self.hands.seen(values)
         if self.after and len(self.sent) == self.after[0]:
             self.after[1]()
 
@@ -100,6 +103,7 @@ class HandsTests(unittest.TestCase):
         self.hands.seen((10, 10))  # nothing is going on
         self.assertIsNone(self.hands.obstacle)
         self.assertEqual(self.hands.position, (10, 10))
+        self.prompt = False
         self.run_(self.hands.travel((300, 300)))
         self.hands.seen((120, 120))  # a late report of our own movement
         self.now += .4
@@ -140,13 +144,25 @@ class HandsTests(unittest.TestCase):
         self.assertEqual((len(waits), self.pressed()), (1, []))
 
     def test_drag_ends_only_where_it_should(self):
-        async def sleep(seconds):
-            self.now += seconds
-            self.hands.shown = (200, 100)  # stuck somewhere on the way
-        self.hands._sleep = sleep
-        with self.assertRaises(TakenOver):
-            self.run_(self.hands.drag((10, 10)))
-        self.assertEqual(self.pressed(), [])
+        for shown in ((200, 100), None):  # stuck on the way, or hidden or on another screen
+            async def sleep(seconds):
+                self.now += seconds
+                self.hands.shown = shown
+            self.hands = Hands(self.send, (1000, 500), 900, 40, sleep=sleep)
+            with self.subTest(shown), self.assertRaises(TakenOver):
+                self.run_(self.hands.drag((10, 10)))
+            self.assertEqual(self.pressed(), [])
+
+    def test_a_small_step_back_after_arriving(self):
+        """The last places on the way are close to the target, but they lie behind us."""
+        for action in (lambda: self.hands.press(["enter"]), lambda: self.hands.click(count=2)):
+            self.hands = Hands(self.send, (1000, 500), 900, 40, sleep=soon)
+            self.run_(self.hands.travel((600, 250)))
+            self.sent.clear()
+            with self.assertRaises(TakenOver), self.hands.action():
+                self.hands.seen((589, 250))
+                self.run_(action())
+            self.assertEqual(self.sent, [])
 
     def test_pauses_belong_to_the_action(self):
         self.now += 10

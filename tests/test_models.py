@@ -245,15 +245,19 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(self.two.calls), 1)
 
     def test_settings_change_during_the_question(self):
-        """A yes for one address must not send anything to another one."""
+        """A yes for one address must not send anything to another one. That one gets its own question."""
+        asked = []
+
         async def consent(role, provider):
+            asked.append(provider.url)
             self.a.url = self.two.url
-            return True
+            return len(asked) == 1
 
         self.client.consent = consent
         self.store.settings.roles["actor"] = [self.preferred]
-        with self.assertRaises(ModelError):
+        with self.assertRaisesRegex(ModelError, "did not allow"):
             self.ask()
+        self.assertEqual(asked, [self.one.url, self.two.url])
         self.assertEqual((self.one.calls, self.two.calls), ([], []))
 
     def test_backups_go_offline_during_the_last_check(self):
@@ -297,6 +301,30 @@ class ModelTests(unittest.TestCase):
         with patch.object(address, "parse", classify), self.assertRaises(ModelError):
             self.ask(build)
         self.assertEqual((self.one.calls, self.two.calls), ([], []))
+
+    def test_a_new_order_counts_at_once(self):
+        """One local model, then two on the internet. The user puts the last one first while the local one answers."""
+        parse, local, third = address.parse, Provider("Local", self.one.url), Server()
+        self.addCleanup(third.close)
+        a, b = Provider("A", self.two.url), Provider("B", third.url)
+        self.store.settings.providers = [local, a, b]
+        own, first, second = (Choice(p.id, "m") for p in (local, a, b))
+        self.store.settings.roles["actor"] = [own, first, second]
+
+        def classify(url):
+            result = parse(url)
+            return result if url == local.url else replace(result, where=address.PRIVATE)
+
+        def build():
+            self.store.settings.roles["actor"] = [second, own, first]
+            return []
+
+        self.one.responses.append((500, {}))
+        third.responses.append(OK)
+        with patch.object(address, "parse", classify):
+            # The local request was under way, so it is not sent. The new first choice answers.
+            self.assertEqual(self.ask(build).provider, b)
+        self.assertEqual((self.two.calls, len(third.calls)), ([], 1))
 
     def test_backup_changes_while_the_first_model_answers(self):
         def build():

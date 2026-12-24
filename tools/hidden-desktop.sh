@@ -47,6 +47,11 @@ stop=Meta+Shift+Backspace,Meta+Shift+Backspace,Stop the agent
 talk=Meta+Shift+Space,Meta+Shift+Space,Hold to talk
 CONF
 printf '[Wallet]\nEnabled=%s\nFirst Use=false\n' "${WALLET:-false}" > "$HIDDEN/config/kwalletrc"
+# ABOVE=1 keeps the app's window visible, as the README suggests.
+if [ -n "${ABOVE:-}" ]; then
+    printf '[General]\ncount=1\nrules=1\n[1]\nDescription=above\nabove=true\naboverule=2\nposition=%s\npositionrule=2\ntitle=Voice Speed\ntitlematch=1\n' \
+        "${ABOVE_AT:-800,40}" > "$HIDDEN/config/kwinrulesrc"
+fi
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_RUNTIME_DIR -u PULSE_SERVER -u PULSE_RUNTIME_PATH \
     HOME="$HIDDEN/home" XDG_RUNTIME_DIR="$HIDDEN/run" XDG_CONFIG_HOME="$HIDDEN/config" \
     XDG_DATA_HOME="$HIDDEN/data" XDG_CACHE_HOME="$HIDDEN/cache" XDG_STATE_HOME="$HIDDEN/state" \

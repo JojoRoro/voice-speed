@@ -216,6 +216,37 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(self.logged("session")[-1], "Sharing and input are off.")
             self.assertEqual((self.window.portal, self.window.task, self.window.current), (None, None, "idle"))
 
+    def test_errors_end_a_recording_and_forget_the_past(self):
+        self.window.past = ["Earlier task: something private"]
+        self.window.mic.set_active(True)
+        self.assertTrue(self.window.recorder.live)
+        self.open("screen", main.ModelError("No."))
+        self.assertEqual((self.window.recorder.live, self.window.mic.get_active()), (False, False))
+        self.assertEqual((self.window.past, self.window.current), ([], "idle"))
+
+    def rows(self):
+        return sum(1 for _ in self.window.rows)
+
+    def test_the_log_stands_still_while_the_agent_acts(self):
+        """Every change of our own window is a change of the screen that the agent compares."""
+        self.window.agent = SimpleNamespace(tell=None)
+        before = self.rows()
+        self.window.state("thinking")
+        self.run_(asyncio.sleep(.2))
+        height = self.window.detail_label.get_height()
+        self.window.log("action", "Press Ctrl+A")
+        self.window.state("waiting", "Press Ctrl+A " * 30)
+        self.window.log("decision", "Allowed by you")
+        self.window.state("acting", "Press Ctrl+A " * 30)
+        self.run_(asyncio.sleep(.1))
+        self.assertEqual((self.rows(), self.window.detail_label.get_height()), (before, height))
+        self.assertEqual(self.logged("decision"), ["Allowed by you"])
+        self.window.state("thinking")
+        self.assertEqual(self.rows(), before + 2)
+        self.window.agent = None
+        self.window.log("session", "Sharing ended.")
+        self.assertEqual(self.rows(), before + 3)
+
     def test_stop_right_after_sharing_closes_the_picture(self):
         read, write = os.pipe()
         self.addCleanup(os.close, read)
