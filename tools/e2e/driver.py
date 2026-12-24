@@ -57,7 +57,7 @@ def activate(app):
     window.present()
 
     def begin():
-        print("SUBMIT", window.submit("Practice"), flush=True)
+        print("SUBMIT", window.submit(plan.get("request", "Practice")), flush=True)
         return False
 
     handled = []

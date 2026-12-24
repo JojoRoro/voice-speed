@@ -90,6 +90,51 @@ class WindowTests(unittest.TestCase):
                          ["https://cloud.example:443 screenshots", "https://cloud.example:443 voice",
                           "http://127.0.0.1:9 screenshots"])
 
+    def assert_newest_in_view(self):
+        """Checks where the entry is really drawn, because the scrollbar alone can be wrong."""
+        row, window = self.window.rows.get_last_child(), self.window.scroller
+
+        def hidden():
+            drawn = row.compute_bounds(window)[1]
+            return drawn.origin.y + drawn.size.height - window.get_height() if drawn.size.height else math.inf
+
+        async def settle():
+            for _ in range(30):  # drawing is slow right after the window opens
+                await asyncio.sleep(.05)
+                if hidden() < 1:
+                    break
+            await asyncio.sleep(.1)
+
+        self.run_(settle())
+        self.assertLess(hidden(), 1)
+
+    def test_the_newest_entry_stays_in_view(self):
+        long = "The active tab shows a page about a speech-to-text model with several details. " * 3
+        place = self.window.scroller.get_vadjustment()
+
+        async def add(kind, count, text=long):
+            for _ in range(count):
+                self.window.log(kind, text)
+            await asyncio.sleep(.15)
+
+        self.run_(add("request", 1))
+        for count in (3, 1, 2, 1):
+            self.run_(add("say", count))
+            self.assert_newest_in_view()
+        self.window.agent = object()  # entries wait for the next state and arrive together with other changes
+        self.run_(add("check", 1))
+        self.run_(add("done", 1))
+        self.window.agent = None
+        self.window.preview.set_visible(True)
+        self.window.state("idle")
+        self.assert_newest_in_view()
+        # Someone who reads further up is left alone until the next request.
+        place.set_value(0)
+        self.run_(add("say", 1))
+        self.assertEqual(place.get_value(), 0)
+        self.run_(add("request", 1, "Next"))
+        self.assert_newest_in_view()
+
     def approve(self, act):
         async def both():
             waiting = asyncio.ensure_future(self.window.approve("Click “Send”", ["it may send something"]))

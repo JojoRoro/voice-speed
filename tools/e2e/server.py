@@ -1,7 +1,7 @@
 """A fake model server for tests. It finds coloured targets in the picture it receives, like a real model would.
 
 Usage: server.py PORT_FILE SCRIPT_JSON LOG. The script is a list of actions for the main model. A "find" colour
-in an action is replaced by the position of that colour. Judge and planner replies are fixed.
+in an action is replaced by the position of that colour. A string is sent as it is. Judge and planner replies are fixed.
 """
 
 import base64
@@ -71,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
             text = json.dumps({"verdict": "done", "reason": "The practice window shows it."})
         else:
             action = script.pop(0) if script else {"action": "done", "text": "Script finished"}
-            colour = action.pop("find", None)
+            colour = action.pop("find", None) if isinstance(action, dict) else None
             if colour:
                 found = locate(pictures[0], colour)
                 print("found", colour, found, file=log)
@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
                     action["x"], action["y"] = found[:2]
                 else:
                     action = {"action": "ask", "text": f"I cannot see {colour}"}
-            text = json.dumps(action)
+            text = action if isinstance(action, str) else json.dumps(action)
         print("reply", text, file=log)
         half = len(text) // 2
         chunks = [{"choices": [{"delta": {"content": part}}]} for part in (text[:half], text[half:])]

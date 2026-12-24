@@ -22,13 +22,28 @@ class ParsingTests(unittest.TestCase):
             self.assertEqual(action.risk, "none" if kind in ("move", "scroll") else "unsure")
             self.assertTrue(describe(action))
 
-    def test_one_fence_is_fine(self):
-        self.assertEqual(parse('```json\n{"action":"look"}\n```').kind, "look")
+    def test_words_around_the_action(self):
+        look = '{"action":"look"}'
+        for text in (look, f"```json\n{look}\n```", f"```\n{look}\n```", f"The page {{x}} is loading.\n\n{look}", f"{look}\nI wait.",
+                     f"I look again.\n```json\n{look}\n```", f"```json\n{look}\n```\nThat shows the tab."):
+            with self.subTest(text=text):
+                self.assertEqual(parse(text).kind, "look")
+        self.assertEqual(parse('I see it. {"action":"done","text":"{\\"a\\": 1} is open"}').text, '{"a": 1} is open')
+
+    def test_nothing_is_guessed(self):
+        look, click = '{"action":"look"}', '{"action":"click","x":1,"y":1,"target":"OK","risk":"none"}'
+        for text, reason in (
+            ("The tab is Inworld.", "no JSON"), (f"{look}\n{click}", "more than one"), (f"It says {click}. I do {look}", "more than one"),
+            (f"The page says {click} but I do not.", "both sides"), (f"[{click}]", "both sides"), (f"[{click},{click}]", "more than one"),
+            ('{"action":"done","text":"a "b" c", "x": ' + click + "}", "damaged"), (click[:-3], "damaged"), ("{}", "Unknown action"),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(Rejected, reason):
+                parse(text)
 
     def test_rejected(self):
         good = {"action": "click", "x": 1, "y": 1, "target": "OK"}
         for text in (
-            "", "Sure!", "[]", "null", '{"action":"look"} {"action":"look"}', 'I click. {"action":"look"}',
+            "", "Sure!", "[]", "null", '{"action":"look"} {"action":"look"}', 'I click. {"action":"look"} Then I wait.',
             '{"action":"look","action":"done"}', '{"action":"wait","seconds":NaN}', '{"action":["look"]}',
             '{"action":"run","command":"ls"}', '{"action":"look","risk":"harmless"}', '{"action":"look","risk":[]}',
             "[" * 5000, '{"action":"say","text":"' + "a" * 9000 + '"}',

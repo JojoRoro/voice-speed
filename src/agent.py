@@ -25,6 +25,11 @@ VERDICTS = ("progress", "stuck", "done", "not done", "risky")
 FEW, SOME, MUCH, MOST = .04, .1, .25, .4
 
 
+def _start(reply):
+    text = " ".join("".join(c if c.isprintable() else " " for c in reply).split())
+    return text if len(text) <= 200 else text[:200] + "…"
+
+
 class Said(str):
     """A note with the user's own words. These are always kept."""
 
@@ -69,11 +74,13 @@ class Agent:
             if not await self._within_limits(self.steps):
                 return "Stopped at the limit."
             self.steps += 1
+            reply = await self._ask("actor", self._actor_messages)
             try:
-                action = parse(await self._ask("actor", self._actor_messages))
+                action = parse(reply)
             except Rejected as error:
-                self.ui.log("problem", f"The model's reply could not be used. {error}")
-                self.notes.append(f"Your reply was rejected and nothing happened: {error}")
+                self.ui.log("problem", f"The model's reply could not be used. {error} It said: “{_start(reply)}”")
+                self.notes.append(f"Your reply was rejected and nothing happened: {error} "
+                                  'Reply with one JSON object such as {"action":"look"} and no other text.')
                 await self._trouble(self.loops.reject())
                 continue
             if action.kind in INPUT:

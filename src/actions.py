@@ -43,8 +43,11 @@ KEYS = {
 }
 
 
+OBJECT = re.compile(r'\{\s*["}]')  # where a JSON object starts
+
+
 class Rejected(ValueError):
-    """The reply is not exactly one allowed action."""
+    """The reply does not hold exactly one allowed action."""
 
 
 @dataclass(frozen=True)
@@ -69,13 +72,13 @@ class Action:
 
 
 def one_object(text):
-    """Parse exactly one JSON object. A single ```json fence around it is accepted."""
+    """Read the only JSON object in a reply. Many models put it in a ```json fence or add a sentence before or after it.
+
+    Nothing is guessed: a second object, a damaged one, or text on both sides makes the reply unusable.
+    """
     text = text.strip()
     if len(text) > 8000:
         raise Rejected("The reply is too long.")
-    first, _, rest = text.partition("\n")
-    if first.rstrip() in ("```", "```json") and rest.endswith("```"):
-        text = rest[:-3]
 
     def unique(pairs):
         if len({k for k, _ in pairs}) != len(pairs):
@@ -85,14 +88,20 @@ def one_object(text):
     def constant(name):
         raise Rejected(f"{name} is not a number.")
 
+    start = OBJECT.search(text)
+    if not start:
+        raise Rejected("The reply has no JSON object.")
     try:
-        value = json.loads(text, object_pairs_hook=unique, parse_constant=constant)
+        value, end = json.JSONDecoder(object_pairs_hook=unique, parse_constant=constant).raw_decode(text, start.start())
     except Rejected:
         raise
     except (ValueError, RecursionError):
-        raise Rejected("The reply is not one JSON object.") from None
-    if not isinstance(value, dict):
-        raise Rejected("The reply is not one JSON object.")
+        raise Rejected("The JSON object in the reply is damaged.") from None
+    before, after = text[:start.start()], text[end:]
+    if OBJECT.search(after):
+        raise Rejected("The reply has more than one JSON object.")
+    if re.sub(r"```(json)?\s*$", "", before).strip() and re.sub(r"^\s*```", "", after).strip():
+        raise Rejected("The reply has text on both sides of the JSON object.")
     return value
 
 

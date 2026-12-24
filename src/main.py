@@ -77,6 +77,7 @@ class Window(Adw.ApplicationWindow):
         self.waiting = None  # future for an answer from the user
         self.approval = None  # Approval while an action needs one
         self.entries = []  # (time, kind, text), the session log
+        self.following = True  # keep the newest log entry in view, until the user scrolls up
         self.unshown = []  # (kind, text) of entries without a row yet
         self.past = []  # what earlier tasks in this session did
         self.talking = None  # task that turns speech into text
@@ -132,7 +133,9 @@ class Window(Adw.ApplicationWindow):
         self.empty.set_child(self.setup_button)
         self.rows = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["background"])
         self.scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.rows)
-        self.scroller.get_vadjustment().connect("changed", lambda a: a.set_value(a.get_upper()))
+        place = self.scroller.get_vadjustment()
+        place.connect("changed", lambda _: GLib.idle_add(self._show_newest, priority=GLib.PRIORITY_HIGH_IDLE))
+        place.connect("value-changed", self._scrolled)
         self.stack = Gtk.Stack()
         self.stack.add_child(self.empty)
         self.stack.add_child(self.scroller)
@@ -246,7 +249,19 @@ class Window(Adw.ApplicationWindow):
         while self.unshown:
             self._add_row(*self.unshown.pop(0))
 
+    def _show_newest(self):
+        # Runs after the layout. A move in the middle of it changes the scrollbar but not the text.
+        place = self.scroller.get_vadjustment()
+        if self.following:
+            place.set_value(place.get_upper())
+        return False
+
+    def _scrolled(self, place):
+        self.following = place.get_value() + place.get_page_size() >= place.get_upper() - 20
+
     def _add_row(self, kind, text):
+        if kind == "request":
+            self.following = True
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8,
                       margin_top=5, margin_bottom=5)
         style = {"problem": "warning", "done": "success", "request": "accent"}.get(kind, "dim-label")

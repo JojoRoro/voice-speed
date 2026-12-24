@@ -164,7 +164,9 @@ class ActingTests(unittest.TestCase):
         world = World("I will click now.", json.dumps(click()) * 2, {**click(), "then": "enter"}, DONE)
         world.run()
         self.assertEqual(world.events, [])
-        self.assertTrue(any("could not be used" in t for t in world.logged("problem")))
+        self.assertIn("could not be used", world.logged("problem")[0])
+        self.assertIn("It said: “I will click now.”", world.logged("problem")[0])
+        self.assertIn('Reply with one JSON object such as {"action":"look"}', world.stories[1][1])
         self.assertTrue(any("loop" in t for t in world.logged("problem")))
 
     def test_look_only(self):
