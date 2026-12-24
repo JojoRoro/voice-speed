@@ -9,16 +9,19 @@ The parts it needs are passed in, so tests can run it with a fake model, screen 
 
 import asyncio
 import base64
+import re
 from math import dist
 from time import monotonic
 
 from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse
 from hands import NEAR, RIGHT, TakenOver
 import prompts
-from vision import CELLS, Loops, cells, changed
+from vision import CELLS, Loops, cells, changed, replaced
 
 VERDICTS = ("progress", "stuck", "done", "not done", "risky")
-MUCH, MOST = .1, .4  # shares of the screen that changed
+# Shares of the screen that changed: before a key, before the Enter after a text, and while typing.
+# Suggestions often open while typing, so that needs more to count as another window.
+SOME, MUCH, MOST = .04, .25, .4
 
 
 class Said(str):
@@ -35,6 +38,7 @@ class Agent:
         self.ui, self.settings, self.clock, self.sleep = ui, settings, clock, sleep
         self.notes = list(past)  # what the model is told about the past
         self.loops = Loops()
+        self.restless = set()  # cells that changed by themselves before the model decided, such as a video
         self.steps = self.good = self.stage = self.refused = self.unproven = 0
         self.cost, self.cost_known = 0.0, True
         self.started, self.waited = clock(), 0.0
@@ -53,6 +57,8 @@ class Agent:
 
     async def run(self):
         """Returns the closing text. Raises Problem or models.ModelError."""
+        if self.hands:
+            self.hands.obstacle = None  # whatever happened before this task
         while True:
             if self.pausing:
                 await self._pause("Paused by you.")
@@ -106,6 +112,16 @@ class Agent:
             raise Problem("The shared picture is gone.")
         return self.eyes.latest
 
+    async def _changing(self):
+        """Cells that change twice in a row without us. A window that opens only changes them once."""
+        first = self._look()
+        await self.sleep(.15)
+        second = self._look()
+        if second is first:
+            return set()
+        await self.sleep(.15)
+        return cells(first.thumb(), second.thumb()) & cells(second.thumb(), self._look().thumb())
+
     def _story(self):
         recent = len(self.notes) - 20
         lines = [note if isinstance(note, Said) else note[:600]
@@ -114,6 +130,7 @@ class Agent:
 
     async def _actor_messages(self):
         # Called again for every attempt, so a backup model always decides on a new picture.
+        self.restless = await self._changing()
         self.earlier, self.seen = self.seen, await self._picture()
         content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
                    _image(self.seen.jpeg())]
@@ -242,7 +259,8 @@ class Agent:
             return True
         self.ui.state("waiting", text)
         spot = self.seen.marked(action.x, action.y) if action.x is not None else None
-        answer = await self._user(self.ui.approve(text, reasons, spot))
+        exact = text if action.x is None else f"{text} (x {action.x:g}, y {action.y:g})"
+        answer = await self._user(self.ui.approve(exact, reasons, spot))
         self.ui.log("decision", {True: "Allowed by you", False: "Refused by you"}.get(answer, "No answer in time, so no"))
         if answer:
             self.warning, self.refused = None, 0
@@ -257,36 +275,59 @@ class Agent:
 
     async def _perform(self, a):
         """Returns (what happened, whether it had a visible effect)."""
+        mode = self.settings.mode  # the approval was given, or not needed, under this mode
+        with self.hands.action(lambda: self.settings.mode == mode):
+            before, obstacle = await self._input(a)
+        if obstacle:
+            return obstacle, False
+        if a.kind == "move":
+            return "The pointer is there.", True
+        after = await self._settled()
+        effect = cells(before.thumb(), after.thumb()) - self.loops.moving
+        if a.x is not None and not effect:
+            scale = self.seen.width / self.hands.width
+            near = (a.x, a.y, int(160 * scale), int(100 * scale))
+            effect = changed(before.patch(*near), after.patch(*near)) > .002
+        return ("Done. The screen changed.", True) if effect else ("Done, but nothing visible changed.", False)
+
+    async def _input(self, a):
+        """Send one action. Returns (the picture right before it, None), or (None, why it was not completed)."""
         hands = self.hands
         if a.x is None and self.ui.has_focus():
-            return ("Not done: the Voice Speed window has the keyboard focus. "
-                    "Click the window you want to use first."), False
+            return None, ("Not done: the Voice Speed window has the keyboard focus. "
+                          "Click the window you want to use first.")
         points = [] if a.x is None else [(a.x, a.y)] + ([(a.to_x, a.to_y)] if a.kind == "drag" else [])
         scale = self.seen.width / hands.width
 
-        def moved_on(width, height):
+        def differs(test, width, height):
             """Another window or dialog may have opened since the model decided."""
             now = self._look()
-            return any(changed(*(p.patch(x, y, int(width * scale), int(height * scale)) for p in (self.seen, now))) > .35
+            return any(test(*(p.patch(x, y, int(width * scale), int(height * scale)) for p in (self.seen, now)))
                        for x, y in points)
 
-        changed_note = "Not done: the screen changed at the target since the last picture.", False
-        if moved_on(120, 60):
+        def much(before, after):
+            return changed(before, after) > .35
+
+        changed_note = None, "Not done: the screen changed at the target since the last picture."
+        if differs(much, 120, 60):
             return changed_note
         now = self._look()
         if points:
             now, before = await self._reach(a.x, a.y)
-            if moved_on(300, 200):  # wider, because buttons may light up under the pointer
+            # Now buttons may light up under the pointer, so look wider, and at the pattern close by.
+            if differs(much, 300, 200) or differs(replaced, 100, 40):
                 return changed_note
         else:
             await self.sleep(.35)
             before = self._look()
-        # Whatever changed while nothing was pressed changes by itself, such as a video.
-        self.loops.moving = cells(now.thumb(), before.thumb())
+        # Whatever changed while nothing was pressed is not an effect of this action.
+        self.loops.moving = cells(now.thumb(), before.thumb()) | self.restless
         if a.kind == "move":
-            return "The pointer is there.", True
-        if not points and self._share(self.seen, before) > MUCH:
-            return "Not done: much of the screen changed since the last picture. Check which window is active.", False
+            return before, None
+        if not points and self._share(self.seen, before) > SOME:
+            return None, "Not done: the screen changed since the last picture. Check which window is active."
+        if self._reached(self.steps - 1):
+            return None, "Not done: a limit was reached first."
 
         if a.kind in ("click", "double_click"):
             await hands.click(count=2 if a.kind == "double_click" else 1)
@@ -302,31 +343,29 @@ class Agent:
                 await hands.click()
                 await self.sleep(.3)
                 if self.ui.has_focus():
-                    return "Not done: the click reached the Voice Speed window. Do not use that window.", False
+                    return None, "Not done: the click reached the Voice Speed window. Do not use that window."
+            empty = self._look()
             await self._type(a.text)
             if a.enter:
                 await self.sleep(.2)
+                if self._share(empty, self._look()) > MUCH:
+                    return None, ("The text was typed, but Enter was not pressed, because much of the screen changed. "
+                                  "Check the newest picture first.")
                 await hands.press(["enter"])
         elif a.kind == "key":
             await hands.press(a.keys)
-
-        after = await self._settled()
-        effect = cells(before.thumb(), after.thumb()) - self.loops.moving
-        if points and not effect:
-            near = (a.x, a.y, int(160 * scale), int(100 * scale))
-            effect = changed(before.patch(*near), after.patch(*near)) > .002
-        return ("Done. The screen changed.", True) if effect else ("Done, but nothing visible changed.", False)
+        return before, None
 
     async def _type(self, text):
-        for start in range(0, len(text), 12):
+        for part in re.findall(r"\n|[^\n]{1,12}", text):  # a line break can do as much as Enter
             before = self._look()
-            await self.hands.type(text[start:start + 12])
-            if start + 12 < len(text) and self._share(before, self._look()) > MOST:
+            await self.hands.type(part)
+            if self._share(before, self._look()) > MOST:
                 raise TakenOver("Much of the screen changed while typing, so the text could land in the wrong place.")
 
     def _share(self, before, after):
         """Share of the screen that differs, without what moves by itself."""
-        return len(cells(before.thumb(), after.thumb()) - self.loops.moving) / CELLS
+        return len(cells(before.thumb(), after.thumb()) - self.restless) / CELLS
 
     async def _reach(self, x, y):
         """Move to the target, prove that the pointer is there, and pause before any click.

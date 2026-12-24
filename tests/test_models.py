@@ -256,6 +256,48 @@ class ModelTests(unittest.TestCase):
             self.ask()
         self.assertEqual((self.one.calls, self.two.calls), ([], []))
 
+    def test_backups_go_offline_during_the_last_check(self):
+        """The first model is back after its rest, and its model list is checked when the user changes the rules."""
+        parse = address.parse
+
+        def classify(url):
+            result = parse(url)
+            return replace(result, where=address.PRIVATE) if url == self.b.url else result
+
+        self.store.settings.remote_backup["actor"] = True
+        self.client.cooldown[self.b.id, address.parse(self.b.url).url, "backup"] = -1
+        self.one.responses.append((500, {}))
+        self.two.responses.extend([LIST, OK])
+        real = self.client.list_models
+
+        async def list_models(provider, key=None):
+            result = await real(provider, key)
+            self.store.settings.remote_backup["actor"] = False
+            return result
+
+        self.client.list_models = list_models
+        with patch.object(address, "parse", classify), self.assertRaises(ModelError):
+            self.ask()
+        self.assertEqual([path for path, _, _ in self.two.calls], ["/v1/models"])
+
+    def test_a_local_model_becomes_the_first_choice(self):
+        """From then on nothing may go to the internet, whatever was first when the request began."""
+        parse, local = address.parse, Provider("Local", "http://127.0.0.1:9/v1")
+        self.store.settings.providers.append(local)
+
+        def classify(url):
+            result = parse(url)
+            return result if url == local.url else replace(result, where=address.PRIVATE)
+
+        def build():
+            self.store.settings.roles["actor"] = [Choice(local.id, "own"), self.preferred, self.backup]
+            return []
+
+        self.one.responses.append((500, {}))
+        with patch.object(address, "parse", classify), self.assertRaises(ModelError):
+            self.ask(build)
+        self.assertEqual((self.one.calls, self.two.calls), ([], []))
+
     def test_backup_changes_while_the_first_model_answers(self):
         def build():
             self.store.settings.roles["actor"] = [self.preferred]

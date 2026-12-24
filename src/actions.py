@@ -191,11 +191,15 @@ def place(x, y):
 
 
 def chord(keys):
+    if len(keys) == 1 and len(keys[0]) == 1:
+        return keys[0]  # “a” and “A” are different
     return "+".join(k.capitalize() if len(k) > 1 else k.upper() for k in keys)
 
 
 def describe(action):
     a, at = action, place(action.x, action.y) if action.x is not None else ""
+    if is_secret(a):  # the target could repeat it
+        return "Type a password, code or payment details"
     target = f"“{a.target}” {at}" if a.target else at
     match a.kind:
         case "move":
@@ -212,7 +216,7 @@ def describe(action):
             return f"Scroll {a.direction} {at}, {a.amount} steps"
         case "type":
             # A real line break follows the sign, so it cannot be confused with the character itself.
-            text = "•••" if is_secret(a) else a.text.replace("\n", "⏎\n").replace("\t", "⇥\t")
+            text = a.text.replace("\n", "⏎\n").replace("\t", "⇥\t")
             first = f"Click {target}, then type" if at else "Type"
             return f"{first} “{text}”" + (" and press Enter" if a.enter else "")
         case "key":
@@ -286,17 +290,21 @@ def must_ask(action):
             reasons.append("this can close a window or app")
         if keys in PASTING:
             reasons.append("this pastes whatever is on the clipboard")
-    if action.kind in ("click", "double_click", "drag"):
-        if word := TELLING.search(f"{action.target} {action.note}"):
+    if action.kind in ("click", "double_click", "drag", "type"):
+        # The note of a text says what the text is for, not what the click before it does.
+        if word := TELLING.search(action.target or "" if action.kind == "type" else f"{action.target} {action.note}"):
             reasons.append(f"“{word[0]}” sounds like something you should decide")
     if action.kind == "type":
         if action.enter or "\n" in action.text:
             reasons.append("Enter can submit or run something")
         if "\t" in action.text:
             reasons.append("the text contains a Tab")
+        if action.text[0] == " ":
+            reasons.append("Space can press the selected button")
         if looks_like_command(action.text):
             reasons.append("the text looks like a command")
-    if action.kind in INPUT - {"move", "scroll"} and action.risk != "none":
+    # Saying nothing about the risk is fine for moving and scrolling, and counts as unsure for the rest.
+    if action.kind in INPUT and action.risk not in ("none", "unsure" if action.kind in ("move", "scroll") else ""):
         reasons.append(f"it may {RISKS[action.risk]}")
     return reasons
 

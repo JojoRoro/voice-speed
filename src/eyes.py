@@ -82,7 +82,7 @@ class Picture:
         source = Gst.Caps.from_string(f"video/x-raw,format={self.format.replace('A', 'x')},width={width},"
                                       f"height={height},framerate=0/1,pixel-aspect-ratio=1/1")
         result = GstVideo.video_convert_sample(Gst.Sample.new(buffer, source, None, None),
-                                               Gst.Caps.from_string(caps), 10 * Gst.SECOND)
+                                               Gst.Caps.from_string(caps), 2 * Gst.SECOND)
         buffer = result.get_buffer()
         return buffer.extract_dup(0, buffer.get_size())
 

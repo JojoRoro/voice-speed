@@ -20,6 +20,26 @@ def changed(before, after, level=24):
     return sum(p - q > level or q - p > level for p, q in zip(a, b)) / len(a)
 
 
+def replaced(before, after):
+    """Whether a small patch shows something else now.
+
+    A button that lights up under the pointer keeps its pattern, even with inverted colours.
+    """
+    share = changed(before, after)
+    if share < .03:
+        return False
+    a, b = before[1::4], after[1::4]
+    if len(a) != len(b):
+        return True
+    mean_a, mean_b = sum(a) / len(a), sum(b) / len(b)
+    spread_a = sum((p - mean_a) ** 2 for p in a) / len(a)
+    spread_b = sum((q - mean_b) ** 2 for q in b) / len(b)
+    if min(spread_a, spread_b) < 36:  # at least one is plain, so there is no pattern to compare
+        return share > .1 and max(spread_a, spread_b) >= 36
+    both = sum((p - mean_a) * (q - mean_b) for p, q in zip(a, b)) / len(a)
+    return abs(both) < .5 * (spread_a * spread_b) ** .5
+
+
 class Loops:
     """Notice when the agent goes in circles. Repetition with progress is fine."""
 

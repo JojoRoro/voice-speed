@@ -59,6 +59,19 @@ class ApprovalTests(unittest.TestCase):
                        make(action="key", keys=["ctrl", "s"], risk="none")):
             self.assertEqual(must_ask(action), [], describe(action))
 
+    def test_a_click_before_typing_counts_as_a_click(self):
+        self.assertTrue(must_ask(make(action="type", text="x", x=1, y=1, target="Send", risk="none")))
+        self.assertFalse(must_ask(make(action="type", text="x", x=1, y=1, target="Search field", risk="none",
+                                       note="The message to send later")))
+
+    def test_typing_a_space_can_press_a_button(self):
+        for text in (" ", "  ", " a"):
+            self.assertTrue(must_ask(make(action="type", text=text, risk="none")), text)
+
+    def test_a_named_risk_counts_for_every_input(self):
+        for action in (dict(action="scroll", x=1, y=1, direction="down"), dict(action="move", x=1, y=1, target="OK")):
+            self.assertTrue(must_ask(make(**action, risk="pay")))
+
     def test_the_model_can_only_add_approvals(self):
         self.assertTrue(must_ask(click(risk="pay")))
         self.assertTrue(must_ask(make(action="click", x=1, y=1, target="OK")))  # no risk given
@@ -88,8 +101,10 @@ class ApprovalTests(unittest.TestCase):
     def test_descriptions_show_everything_typed(self):
         action = make(action="type", text="a\nb\tc", x=10, y=990, target="Chat", enter=True)
         self.assertEqual(describe(action), "Click “Chat” at the bottom left, then type “a⏎\nb⇥\tc” and press Enter")
-        secret = make(action="type", text="hunter2", x=1, y=1, target="Password")
-        self.assertNotIn("hunter2", describe(secret))
+        for text, target in (("hunter2", "Password"), ("123456", "OTP 123456")):
+            secret = describe(make(action="type", text=text, x=1, y=1, target=target))
+            self.assertNotIn(text, secret)
+        self.assertNotEqual(describe(make(action="key", keys=["a"])), describe(make(action="key", keys=["A"])))
         self.assertIn("7 steps", describe(make(action="scroll", x=1, y=1, direction="up", amount=7)))
         self.assertIn("(x 3, y 4)", describe(make(action="drag", x=1, y=1, to_x=3, to_y=4, target="File")))
 

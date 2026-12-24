@@ -6,6 +6,7 @@ only while the user's screen sharing session is open.
 
 import asyncio
 from collections import deque
+from contextlib import contextmanager
 from math import dist
 from time import monotonic
 
@@ -29,19 +30,32 @@ class Hands:
                  allowed=lambda: True):
         self._send, self._symbol, self._sleep = send, symbol, sleep
         self._allowed = allowed  # asked before every event except releases
-        self._path = deque(maxlen=90)  # (time, position) of our own latest movements
         self.width, self.height = size
         self.speed, self.delay = speed, typing_delay / 1000
         self.position = (self.width / 2, self.height / 2)
+        self._path = deque([(0, self.position)], maxlen=90)  # (time, position), the newest is where we are
+        self.shown = None  # the pointer as last reported, None while hidden
         self.live = True
+        self.acting = False  # during a whole action, including its pauses
+        self._still = lambda: True
         self.obstacle = None  # set from outside to interrupt the current action
         self.held = []  # (method, code) in the order they went down
         self.last = -1.0  # time of the newest event
 
     @property
     def busy(self):
-        """True while events that we sent may still arrive in a window."""
-        return bool(self.held) or monotonic() - self.last < .25
+        """True during an action and while events that we sent may still arrive in a window."""
+        return self.acting or bool(self.held) or monotonic() - self.last < .25
+
+    @contextmanager
+    def action(self, still=lambda: True):
+        """One action with all its pauses. It is interrupted as soon as `still` is no longer true."""
+        self.acting, self._still = True, still
+        try:
+            yield
+        finally:
+            self.acting, self._still = False, lambda: True
+            self._release()
 
     def stop(self):
         """Block new input at once, then let go of everything."""
@@ -58,15 +72,23 @@ class Hands:
 
         None means hidden, as many programs do while typing, or on another screen.
         """
+        self.shown = place
         if place is None:
             return
-        # Reports lag a little, so anywhere on our own way within the last second is fine.
-        own = [position for time, position in self._path if monotonic() - time < 1]
-        if any(dist(place, position) <= NEAR for position in (self.position, *own)):
-            return
+        # Reports lag a little, so our own way within the last second is fine. They arrive in
+        # order, so once one place is reported, going back to an earlier one is not us.
+        while len(self._path) > 1 and monotonic() - self._path[0][0] > 1:
+            self._path.popleft()
+        for n, (_, position) in enumerate(self._path):
+            if dist(place, position) <= NEAR:
+                for _ in range(n):
+                    self._path.popleft()
+                return
         if self.busy:
             self.interrupt("You moved the mouse.")
         self.position = place
+        self._path.clear()
+        self._path.append((monotonic(), place))
 
     def _release(self):
         while self.held:
@@ -74,13 +96,18 @@ class Hands:
             self._send(method, "iu", code, 0)
             self.last = monotonic()
 
-    def _event(self, method, signature, *values):
+    def _check(self):
         if not self.live:
             raise Stopped
         if not self._allowed():
             raise TakenOver("Mouse and keyboard were turned off.")
+        if not self._still():
+            raise TakenOver("The approval mode was changed.")
         if self.obstacle:
             raise TakenOver(self.obstacle)
+
+    def _event(self, method, signature, *values):
+        self._check()
         self._send(method, signature, *values)
         self.last = monotonic()
 
@@ -95,7 +122,9 @@ class Hands:
     def _up(self, method, code):
         if (method, code) in self.held:
             self.held.remove((method, code))
-            self._event(method, "iu", code, 0)
+            self._send(method, "iu", code, 0)  # letting go is always allowed
+            self.last = monotonic()
+        self._check()
 
     def point(self, x, y):
         """Turn 0 to 1000 into desktop coordinates inside the shared screen."""
@@ -107,12 +136,14 @@ class Hands:
             raise ValueError("outside the shared screen")
         start = self.position
         steps = max(4, round(dist(start, target) / self.speed / STEP))
+        self._path.append((monotonic(), start))
         for n in range(1, steps + 1):
             t = n / steps
             t = t * t * (3 - 2 * t)  # ease in and out
-            self._path.append((monotonic(), self.position))
-            self.position = tuple(a + (b - a) * t for a, b in zip(start, target))
-            self._event("NotifyPointerMotionAbsolute", "dd", *self.position)
+            position = tuple(a + (b - a) * t for a, b in zip(start, target))
+            self._event("NotifyPointerMotionAbsolute", "dd", *position)
+            self.position = position
+            self._path.append((monotonic(), position))
             await self._sleep(STEP)
 
     async def click(self, button=LEFT, count=1):
@@ -131,6 +162,13 @@ class Hands:
             await self._sleep(.2)
             await self.travel(target)
             await self._sleep(.25)
+            for _ in range(20):
+                if self.shown is None or dist(self.shown, target) <= NEAR:
+                    break
+                await self._sleep(.03)
+            else:
+                raise TakenOver("The pointer did not arrive at the target. You may have moved the mouse.")
+            self._check()
         finally:
             self._release()
 

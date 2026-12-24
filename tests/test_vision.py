@@ -1,7 +1,7 @@
 import types
 import unittest
 
-from vision import THUMB, Loops, cells, changed
+from vision import THUMB, Loops, cells, changed, replaced
 
 BLANK = bytes(THUMB[0] * THUMB[1])
 
@@ -30,6 +30,23 @@ class VisionTests(unittest.TestCase):
         self.assertEqual((changed(dark, dark), changed(dark, light)), (0, 1))
         self.assertEqual(changed(dark, light[:200]), 1)  # different sizes cannot be compared
         self.assertEqual(changed(dark, light[:100] + dark[100:]), .25)
+
+
+    def test_replaced(self):
+        def button(face, letters, seed, noise=0):
+            """A plain face with some letters on it."""
+            pixels = [letters if (n * seed) % 7 < 2 else face for n in range(4000)]
+            return b"".join(bytes([0, p, 0, 0]) for p in pixels)
+
+        save = button(230, 20, 3)
+        self.assertFalse(replaced(save, save))
+        self.assertFalse(replaced(save, button(180, 20, 3)))  # lights up
+        self.assertFalse(replaced(save, button(60, 250, 3)))  # inverts
+        self.assertTrue(replaced(save, button(230, 20, 5)))  # the same button with other letters
+        plain = button(230, 230, 1)
+        self.assertFalse(replaced(plain, button(120, 120, 1)))
+        self.assertTrue(replaced(plain, save))
+        self.assertTrue(replaced(save, plain))
 
 
 class LoopTests(unittest.TestCase):

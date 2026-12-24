@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 id=io.github.JojoRoro.VoiceSpeed
 case "$HIDDEN" in */.build/hidden*) ;; *) echo "Only for the hidden desktop"; exit 1 ;; esac
-flatpak install --user --noninteractive --no-deps --no-related --bundle .build/voice-speed.flatpak > "$HIDDEN/install.log" 2>&1
+flatpak install --user --noninteractive --no-deps --no-related --bundle "${BUNDLE:-.build/voice-speed.flatpak}" > "$HIDDEN/install.log" 2>&1
 # KDE's own switch for unattended sharing. It exists only in this private permission store.
 for table in remote-desktop screencast; do
     gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \

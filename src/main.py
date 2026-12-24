@@ -79,6 +79,7 @@ class Window(Adw.ApplicationWindow):
         self.entries = []  # (time, kind, text), the session log
         self.past = []  # what earlier tasks in this session did
         self.talking = None  # task that turns speech into text
+        self.turn = 0  # counts up whenever a spoken answer would mean something else
         self.where = ""
         self._build()
         self.connect("close-request", self._closing)
@@ -300,13 +301,14 @@ class Window(Adw.ApplicationWindow):
         if self.task or not self.store.settings.roles["actor"]:
             return False
         self.log("request", text)
+        self.turn += 1
         self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()]))
         self.refresh()
         return True
 
     async def _work(self, goal, scope):
         """One task from the request to the result. Stopping cancels it at any point."""
-        ending = "idle"
+        well = False
         try:
             if not self.portal and not await self._open_session(scope):
                 self.log("session", "Cancelled. Nothing was shared.")
@@ -316,14 +318,22 @@ class Window(Adw.ApplicationWindow):
             result = await self.agent.run()
             self.past += [f"Earlier task: {goal}", f"Its result: {result}"]
             self.notify_user("Finished", result)
+            well = True
         except (Problem, ModelError) as error:
             self.log("problem", str(error))
             self.notify_user("The task ended", str(error))
+        except Exception:
+            self.log("problem", "Something went wrong inside the app, so the task ended.")
+            raise  # tasks.py reports where
         finally:
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
+                self.turn += 1
                 self.task = self.agent = None
+                if self.portal and not well:
+                    self._close_session()
+                    self.log("session", "Sharing and input are off.")
                 self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
-                self.state(ending)
+                self.state("idle")
 
     async def _open_session(self, scope):
         settings = self.store.settings
@@ -370,6 +380,10 @@ class Window(Adw.ApplicationWindow):
             fd, node, properties = await opened
         except Problem:
             self._close_session()
+            raise
+        except asyncio.CancelledError:
+            if opened.done() and not opened.cancelled() and not opened.exception():
+                os.close(opened.result()[0])  # nobody took it over
             raise
         size = properties.get("size")
         self.eyes = Eyes(fd, node, size, self._picture if scope == "window" else None, self._pointer, self.stop)
@@ -533,11 +547,13 @@ class Window(Adw.ApplicationWindow):
 
     async def _answer(self):
         self.waiting = asyncio.get_running_loop().create_future()
+        self.turn += 1
         self.refresh()
         try:
             text = await self.waiting
         finally:
             self.waiting = None
+            self.turn += 1
             self.refresh()
         if self.current == "paused" and text:
             self.agent.tell(text)
@@ -572,13 +588,13 @@ class Window(Adw.ApplicationWindow):
     def _shortcut(self, name, pressed):
         if name == "allow" and pressed and self.approval and not self.hands.busy:
             self.decide(True)
-        elif name == "talk" and self.store.settings.roles["speech"]:
+        elif name == "talk" and (not pressed or self.store.settings.roles["speech"]):
             self.mic.set_active(pressed)
 
     def _listen(self):
         if self.talking or self.recorder.live:
             return
-        self.meant_for = self.task, self.waiting
+        self.meant_for = self.turn
         try:
             self.recorder.start()
         except RuntimeError as error:
@@ -604,7 +620,7 @@ class Window(Adw.ApplicationWindow):
                 return
             self.entry.set_text(text)  # always shown
             # Step by step, or when the situation changed meanwhile, the user presses the button.
-            same = self.meant_for == (self.task, self.waiting)
+            same = self.meant_for == self.turn
             if text.lower().strip(" .!") in ("stop", "stopp") or same and self.store.settings.mode != "step":
                 self._submitted()
         except ModelError as error:
@@ -632,6 +648,7 @@ class Window(Adw.ApplicationWindow):
             if task:
                 task.cancel()
         self.task = self.agent = self.talking = None
+        self.turn += 1
         active = self.portal is not None
         self._close_session()
         self.where = ""
@@ -670,6 +687,9 @@ class Window(Adw.ApplicationWindow):
         settings = self.store.settings
         if self.scope == "screen" and not settings.whole_screen:
             self.stop("Whole-screen control was turned off")
+        if self.recorder.live and not settings.roles["speech"]:
+            self.recorder.cancel()
+            self.mic.set_active(False)
         if self.hands:
             self.hands.speed, self.hands.delay = settings.pointer_speed, settings.typing_delay / 1000
             if settings.mode == "look" and self.hands.busy:

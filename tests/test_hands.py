@@ -124,6 +124,52 @@ class HandsTests(unittest.TestCase):
         self.assertEqual(self.pressed(), [])
         self.assertEqual(self.sent[-1], ("PointerButton", 272, UP))
 
+    def test_going_back_at_the_end_of_a_drag(self):
+        """Our own way is no excuse for places that we already left."""
+        target, waits = (10, 10), []
+
+        async def sleep(seconds):
+            self.now += seconds
+            if seconds == .25:
+                waits.append(seconds)
+                self.hands.seen(target)
+                self.hands.seen((60, 40))  # on the way that we came
+        self.hands._sleep = sleep
+        with self.assertRaises(TakenOver):
+            self.run_(self.hands.drag(target))
+        self.assertEqual((len(waits), self.pressed()), (1, []))
+
+    def test_drag_ends_only_where_it_should(self):
+        async def sleep(seconds):
+            self.now += seconds
+            self.hands.shown = (200, 100)  # stuck somewhere on the way
+        self.hands._sleep = sleep
+        with self.assertRaises(TakenOver):
+            self.run_(self.hands.drag((10, 10)))
+        self.assertEqual(self.pressed(), [])
+
+    def test_pauses_belong_to_the_action(self):
+        self.now += 10
+        self.assertFalse(self.hands.busy)
+        with self.assertRaises(TakenOver), self.hands.action():
+            self.assertTrue(self.hands.busy)
+            self.hands.seen((20, 20))  # nothing was sent for a long time, but the action goes on
+            self.run_(self.hands.press(["a"]))
+        self.assertEqual((self.sent, self.hands.busy), ([], False))
+
+    def test_nothing_stays_pressed_when_the_rules_change(self):
+        """Letting go never depends on a permission."""
+        for keep in ("allowed", "still"):
+            self.sent.clear()
+            state = [True]
+            self.hands = Hands(self.send, (1000, 500), 900, 40, sleep=soon,
+                               allowed=lambda: state[0] or keep != "allowed")
+            self.after = 1, lambda: state.__setitem__(0, False)
+            with self.subTest(keep), self.assertRaises(TakenOver):
+                with self.hands.action(lambda: state[0] or keep != "still"):
+                    self.run_(self.hands.click(count=2))
+            self.assertEqual((self.pressed(), len(self.sent)), ([], 2))
+
     def test_own_movements_are_not_the_users(self):
         reports = []
 

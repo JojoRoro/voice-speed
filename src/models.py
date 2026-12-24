@@ -256,7 +256,7 @@ class Client:
         self.session.abort()
 
     @asynccontextmanager
-    async def _request(self, provider, path, body=None, key=None):
+    async def _request(self, provider, path, body=None, key=None, still=lambda: True):
         target = _destination(provider)
         url = target.url + path
         try:
@@ -282,6 +282,8 @@ class Client:
             if not key.isascii() or not key.isprintable():
                 raise ModelError("The key contains invalid characters.")
             msg.get_request_headers().replace("Authorization", "Bearer " + key)
+        if not still():  # unlocking the key or taking a picture can take a while
+            raise ModelError("The model settings changed before anything was sent.", retry=True)
 
         try:
             async with asyncio.timeout(OVERALL):
@@ -332,13 +334,13 @@ class Client:
             result.append(ModelInfo(model, name, images))
         return sorted(result, key=lambda item: item.name.casefold())
 
-    async def _chat(self, provider, choice, messages, backup=False, accepted=None):
+    async def _chat(self, provider, choice, messages, backup=False, accepted=None, still=lambda: True):
         body = dict(model=choice.model, messages=messages, stream=True)
         if _openrouter(provider):
             body["usage"] = {"include": True}
             if not choice.thinking:
                 body["reasoning"] = {"enabled": False}
-        async with self._request(provider, "/chat/completions", body) as response:
+        async with self._request(provider, "/chat/completions", body, still=still) as response:
             if accepted:
                 accepted()
             text, cost, delay, reasoned, streaming = await _read_chat(*response)
@@ -346,12 +348,12 @@ class Client:
             cost = 0.0
         return Reply(text, choice.model, provider, choice, cost, delay, reasoned, backup), streaming
 
-    async def _speech(self, provider, choice, wav, accepted=None):
+    async def _speech(self, provider, choice, wav, accepted=None, still=lambda: True):
         body = Soup.Multipart.new("multipart/form-data")
         body.append_form_string("model", choice.model)
         body.append_form_string("response_format", "json")
         body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
-        async with self._request(provider, "/audio/transcriptions", body) as (stream, key, *_):
+        async with self._request(provider, "/audio/transcriptions", body, still=still) as (stream, key, *_):
             if accepted:
                 accepted()
             data = await _body(stream, LINE)
@@ -362,26 +364,28 @@ class Client:
         return text.strip()
 
     async def ask(self, role, build):
-        async def attempt(provider, choice, backup):
+        async def attempt(provider, choice, backup, still):
             messages = build()
             if inspect.isawaitable(messages):
                 messages = await messages
-            reply, _ = await self._chat(provider, choice, messages, backup)
+            reply, _ = await self._chat(provider, choice, messages, backup, still=still)
             return reply
         return await self._try_choices(role, attempt)
 
     async def transcribe(self, wav):
-        return await self._try_choices("speech", lambda p, c, backup: self._speech(p, c, wav))
+        return await self._try_choices("speech", lambda p, c, backup, still: self._speech(p, c, wav, still=still))
 
     def _resting(self, choice, provider):
         return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()
 
-    def _usable(self, role, choice, provider, local):
+    def _usable(self, role, choice, provider):
         """Settings can change while an earlier model is still answering, so this is checked right before use."""
         settings = self.store.settings
-        return (choice in settings.roles[role] and provider in settings.providers
-                and (not local or settings.remote_backup[role] is True
-                     or _destination(provider).where == address.HERE))
+        choices = settings.roles[role]
+        if choice not in choices or provider not in settings.providers:
+            return False
+        local = _destination(self.store.provider(choices[0].provider)).where == address.HERE
+        return not local or settings.remote_backup[role] is True or _destination(provider).where == address.HERE
 
     async def _try_choices(self, role, attempt):
         settings = self.store.settings
@@ -389,19 +393,18 @@ class Client:
         choices = [(choice, replace(self.store.provider(choice.provider))) for choice in settings.roles[role]]
         if not choices:
             raise ModelError("No model is set up for this job.")
-        local = _destination(choices[0][1]).where == address.HERE
         tried = []
         last = ModelError("No model could be used.")
         # With nothing else left, waiting out a cooldown would only delay the user.
-        resting = all(self._resting(c, p) for c, p in choices if self._usable(role, c, p, local))
+        resting = all(self._resting(c, p) for c, p in choices if self._usable(role, c, p))
         for index, (choice, provider) in enumerate(choices):
             target = _destination(provider)
-            if not self._usable(role, choice, provider, local) or (self._resting(choice, provider) and not resting):
+            if not self._usable(role, choice, provider) or (self._resting(choice, provider) and not resting):
                 continue
             if self.consent and not await self.consent(role, provider):
                 last = ModelError(f"You did not allow sending to {provider.name}.")
                 continue
-            if not self._usable(role, choice, provider, local):
+            if not self._usable(role, choice, provider):
                 continue
             identity = (provider.id, target.url, choice.model)
             tried.append(f"{provider.name} ({choice.model})")
@@ -410,7 +413,8 @@ class Client:
                 if identity in self.cooldown and not resting:
                     await self.list_models(provider)
                     self.cooldown.pop(identity, None)
-                result = await attempt(provider, choice, index > 0)
+                result = await attempt(provider, choice, index > 0,
+                                       lambda: self._usable(role, choice, provider))
                 self.cooldown.pop(identity, None)
                 return result
             except ModelError as error:

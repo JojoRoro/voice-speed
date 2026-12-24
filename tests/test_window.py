@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import os
 from pathlib import Path
 import tempfile
 from time import monotonic
@@ -121,32 +122,128 @@ class WindowTests(unittest.TestCase):
         self.assertIs(self.approve(quick_no), False)
         self.assertIsNone(self.window.approval)
 
-    def speak(self, text, meanwhile=lambda: None):
+    def speak(self, text, meanwhile=None):
+        """Ask a question, record, and return the answer that the question got."""
         async def transcribe(_sound):
-            meanwhile()
+            if meanwhile:
+                await meanwhile()
             return text
 
-        async def both():
-            self.window.waiting = asyncio.get_running_loop().create_future()
-            question = self.window.waiting
+        async def job():
+            question = asyncio.ensure_future(self.window._answer())
+            await asyncio.sleep(0)
             self.window.client.transcribe = transcribe
             self.window.mic.set_active(True)
             self.window.mic.set_active(False)
             await asyncio.wait({self.window.talking})
+            await asyncio.sleep(0)
             return question.result() if question.done() else None
-        return self.run_(both())
+        return self.run_(job())
+
+    async def next_question(self):
+        self.window.submit("typed instead")
+        await asyncio.sleep(0)
+        self.next = asyncio.ensure_future(self.window._answer())
+        await asyncio.sleep(0)
 
     def test_speech_only_answers_its_own_question(self):
         self.assertEqual(self.speak("Yes, the blue one"), "Yes, the blue one")
         self.assertEqual(self.window.entry.get_text(), "")
-
-        def next_question():
-            self.window.waiting = asyncio.get_running_loop().create_future()
-        self.assertIsNone(self.speak("Yes, the blue one", next_question))
-        self.assertFalse(self.window.waiting.done())
+        self.assertEqual(self.speak("Yes, the blue one", self.next_question), "typed instead")
+        self.assertFalse(self.next.done())
         self.assertEqual(self.window.entry.get_text(), "Yes, the blue one")
-        self.speak("Stop.", next_question)
+        self.window.submit("done")
+        self.speak("Stop.", self.next_question)
         self.assertEqual(self.window.current, "stopped")
+
+    def test_speech_from_before_another_task(self):
+        """Nothing runs, before and after, but a whole task happened in between."""
+        async def job():
+            async def transcribe(_sound):
+                self.window.turn += 2  # what a task does when it starts and ends
+                return "Do it again"
+            self.window.client.transcribe = transcribe
+            self.window.mic.set_active(True)
+            self.window.mic.set_active(False)
+            await asyncio.wait({self.window.talking})
+        self.run_(job())
+        self.assertIsNone(self.window.task)
+        self.assertEqual(self.window.entry.get_text(), "Do it again")
+
+    def test_letting_go_of_the_talk_key_always_counts(self):
+        self.window._shortcut("talk", True)
+        self.assertTrue(self.window.recorder.live)
+        self.settings.roles["speech"] = []
+        self.window._shortcut("talk", False)
+        self.assertFalse(self.window.recorder.live)
+        self.window._shortcut("talk", True)
+        self.assertFalse(self.window.recorder.live)
+
+    def test_removing_the_speech_model_ends_a_recording(self):
+        self.window._shortcut("talk", True)
+        self.settings.roles["speech"] = []
+        self.window._settings_changed()
+        self.assertFalse(self.window.recorder.live)
+        self.assertFalse(self.window.mic.get_active())
+
+    def open(self, scope, error):
+        """Start a task whose session is open already and whose agent fails."""
+        closed = []
+
+        class FailingAgent:
+            def __init__(self, *_):
+                pass
+
+            async def run(self):
+                raise error
+
+        async def job():
+            self.window.portal = SimpleNamespace(close=lambda: closed.append("portal"))
+            self.window.hands = SimpleNamespace(stop=lambda: closed.append("hands"), busy=False)
+            self.window.eyes = SimpleNamespace(stop=lambda: closed.append("eyes"))
+            self.window.scope = scope
+            self.window.submit("Do something")
+            await asyncio.wait({self.window.task})
+        with patch.object(main, "Agent", FailingAgent):
+            self.run_(job())
+        return closed
+
+    def test_errors_close_everything(self):
+        for error, words in ((main.ModelError("The server did not accept the key."), "did not accept the key"),
+                             (KeyError("a bug"), "inside the app")):
+            self.assertEqual(self.open("screen", error), ["hands", "eyes", "portal"])
+            self.assertIn(words, self.logged("problem")[-1])
+            self.assertEqual(self.logged("session")[-1], "Sharing and input are off.")
+            self.assertEqual((self.window.portal, self.window.task, self.window.current), (None, None, "idle"))
+
+    def test_stop_right_after_sharing_closes_the_picture(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        os.set_blocking(read, False)  # fail instead of waiting when the other side stays open
+
+        class QuickPortal:
+            def __init__(self, *_):
+                pass
+
+            def bind_shortcuts(self, done):
+                done({"stop": "Meta+Backspace"})
+
+            def watch_lock(self, ready):
+                asyncio.get_running_loop().call_later(.05, ready)
+
+            def share(_self, _scope, shared):
+                shared(write, 1, {"size": (100, 100)})
+                self.window.stop("Stopped by the test")  # before the task could take the picture
+
+            def close(self):
+                pass
+
+        async def job():
+            self.window.submit("Do something")
+            await asyncio.wait({self.window.task})
+        with patch.object(main, "Portal", QuickPortal):
+            self.run_(job())
+        self.assertEqual(os.read(read, 1), b"")  # the end, because the other side is closed
 
     def test_speech_waits_for_the_button_in_step_by_step(self):
         self.settings.mode = "step"

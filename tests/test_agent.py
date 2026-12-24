@@ -23,18 +23,19 @@ class ModelError(Exception):
 class Picture:
     width, height, black = 1000, 1000, False
 
-    def __init__(self, number):
-        self.number = number
+    def __init__(self, number, window=0, button=b"\0\0\0\0" * 100):
+        self.number, self.window, self.button = number, window, button
 
     def thumb(self):
         data = bytearray(BLACK)
+        data[len(data) // 2:] = bytes([self.window]) * (len(data) // 2)  # brightness of the lower half
         for y in range(10):  # a cell that differs for every picture number
             start = (self.number // 32 % 18 * 10 + y) * THUMB[0] + self.number % 32 * 10
             data[start:start + 10] = b"\xff" * 10
         return bytes(data)
 
     def patch(self, x, y, width, height):
-        return bytes([0, 0, 0, 0]) * 100
+        return self.button if height == 40 else bytes([0, 0, 0, 0]) * 100
 
     def jpeg(self, longest=1600):
         return b"picture %d" % self.number
@@ -54,7 +55,7 @@ class World:
         self.judge, self.planner = list(judge or ()), planner
         self.events, self.lines, self.stories, self.asked, self.approvals = [], [], [], [], []
         self.spots = []
-        self.now, self.dead, self.on_event = 0.0, False, None
+        self.now, self.dead, self.on_event, self.on_sleep = 0.0, False, None, None
         self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
         self.latest, self.pointer = Picture(0), (500, 500)
         self.settings = types.SimpleNamespace(
@@ -65,6 +66,8 @@ class World:
 
     async def sleep(self, seconds):
         self.now += seconds
+        if self.on_sleep:
+            self.on_sleep(seconds)
         await asyncio.sleep(0)
 
     # mouse and keyboard
@@ -75,7 +78,7 @@ class World:
         else:
             self.events.append((kind, *values))
             if not self.dead:
-                self.latest = Picture(self.latest.number + 1)
+                self.latest = Picture(self.latest.number + 1, self.latest.window)
         if self.on_event:
             self.on_event(kind)
 
@@ -195,15 +198,71 @@ class ActingTests(unittest.TestCase):
         self.assertEqual(world.events, [])
         self.assertIn("changed at the target", world.logged("result")[0])
 
-    def test_another_window_before_a_key(self):
-        world = World({"action": "key", "keys": ["a"], "risk": "none"}, DONE)
-        with patch.object(module, "cells", lambda a, b: set(range(100)) if a is not b else set()):
-            world.agent._look = lambda looks=iter(range(9)): Picture(next(looks))
-            world.agent.loops.moving = set()
-            with patch.object(Agent, "_share", return_value=.5):
-                world.run()
+    def test_another_button_at_the_target(self):
+        """It is too small to change much of the surroundings."""
+        world = World(click(), DONE)
+
+        def replace(_kind):
+            if world.pointer == (300, 400):
+                world.latest = Picture(0, button=b"\0\0\0\0\0\xff\0\0" * 50)
+        world.on_event = replace
+        world.run()
         self.assertEqual(world.events, [])
-        self.assertIn("much of the screen changed", world.logged("result")[0])
+        self.assertIn("changed at the target", world.logged("result")[0])
+
+    KEY = {"action": "key", "keys": ["a"], "risk": "none"}
+
+    def test_another_window_right_before_a_key(self):
+        world = World(self.KEY, DONE)
+
+        def open_window(seconds):
+            if seconds == .35:
+                world.latest = Picture(0, window=255)
+        world.on_sleep = open_window
+        world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("Check which window is active", world.logged("result")[0])
+
+    def test_a_video_does_not_block_keys(self):
+        world = World(self.KEY, DONE)
+        world.on_sleep = lambda _seconds: setattr(world, "latest", Picture(0, window=255 - world.latest.window))
+        world.run()
+        self.assertEqual(len(world.events), 2)
+
+    def test_another_window_right_before_enter(self):
+        world = World({"action": "type", "text": "rm notes", "enter": True, "risk": "none"}, DONE)
+
+        def open_window(seconds):
+            if seconds == .2 and world.events:
+                world.latest = Picture(world.latest.number, window=255)
+        world.on_sleep = open_window
+        world.run()
+        self.assertEqual(len(world.events), 2 * len("rm notes"))
+        self.assertIn("Enter was not pressed", world.logged("result")[0])
+
+    def test_the_mouse_moves_before_a_key(self):
+        world = World(self.KEY, DONE)
+        world.on_sleep = lambda seconds: seconds == .35 and world.hands.seen((700, 700))
+        world.run()
+        self.assertEqual((world.events, world.logged("paused")), ([], ["You moved the mouse."]))
+
+    def test_step_by_step_is_turned_on_during_an_action(self):
+        world = World(click(), DONE)
+        world.on_event = lambda _kind: setattr(world.settings, "mode", "step")
+        world.run()
+        self.assertEqual((world.events, world.logged("paused")), ([], ["The approval mode was changed."]))
+
+    def test_time_runs_out_on_the_way(self):
+        world = World(click(), DONE, minutes=1)
+        world.on_event = lambda _kind: world.now < 60 and setattr(world, "now", 60)
+        self.assertEqual(world.run(), "Stopped at the limit.")
+        self.assertEqual(world.events, [])
+
+    def test_an_old_interruption_does_not_stop_a_new_task(self):
+        world = World(click(), DONE)
+        world.hands.interrupt("You moved the mouse.")
+        world.run()
+        self.assertEqual(world.events, PRESSES)
 
     def test_a_dialog_while_typing(self):
         world = World({"action": "type", "text": "a" * 40, "risk": "none"}, DONE)
@@ -249,7 +308,7 @@ class ApprovalTests(unittest.TestCase):
         world = World(click(risk="send"), DONE)
         world.run()
         (text, reasons, before), = world.approvals
-        self.assertEqual((text, before), ("Click “Button” at the left", 0))
+        self.assertEqual((text, before), ("Click “Button” at the left (x 300, y 400)", 0))
         self.assertEqual(world.events, PRESSES)
         self.assertEqual(world.spots, [("marked", 300, 400)])
 
