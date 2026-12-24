@@ -11,9 +11,11 @@
       "buildsystem": "simple",
       "build-commands": [
         "install -Dm755 main.py /app/bin/voice-speed",
-        "rm main.py && install -m644 *.py /app/bin/"
+        "rm main.py && install -m644 *.py /app/bin/",
+        "install -Dm644 *.desktop -t /app/share/applications",
+        "install -Dm644 icon.svg /app/share/icons/hicolor/scalable/apps/io.github.JojoRoro.VoiceSpeed.svg"
       ],
-      "sources": [{"type": "dir", "path": "src"}]
+      "sources": [{"type": "dir", "path": "src"}, {"type": "dir", "path": "assets"}]
     }
   ]
 }

@@ -5,6 +5,7 @@ only while the user's screen sharing session is open.
 """
 
 import asyncio
+from collections import deque
 from math import dist
 from time import monotonic
 
@@ -24,15 +25,18 @@ class TakenOver(Exception):
 
 
 class Hands:
-    def __init__(self, send, size, speed, typing_delay, symbol=character, sleep=asyncio.sleep):
+    def __init__(self, send, size, speed, typing_delay, symbol=character, sleep=asyncio.sleep,
+                 allowed=lambda: True):
         self._send, self._symbol, self._sleep = send, symbol, sleep
+        self._allowed = allowed  # asked before every event except releases
+        self._path = deque(maxlen=90)  # (time, position) of our own latest movements
         self.width, self.height = size
         self.speed, self.delay = speed, typing_delay / 1000
         self.position = (self.width / 2, self.height / 2)
         self.live = True
         self.obstacle = None  # set from outside to interrupt the current action
         self.held = []  # (method, code) in the order they went down
-        self.last = self.moved = -1.0  # time of the newest event and of the newest movement
+        self.last = -1.0  # time of the newest event
 
     @property
     def busy(self):
@@ -54,9 +58,13 @@ class Hands:
 
         None means hidden, as many programs do while typing, or on another screen.
         """
-        if place is None or monotonic() - self.moved < .3:  # reports lag a little behind our own movements
+        if place is None:
             return
-        if self.busy and dist(place, self.position) > NEAR:
+        # Reports lag a little, so anywhere on our own way within the last second is fine.
+        own = [position for time, position in self._path if monotonic() - time < 1]
+        if any(dist(place, position) <= NEAR for position in (self.position, *own)):
+            return
+        if self.busy:
             self.interrupt("You moved the mouse.")
         self.position = place
 
@@ -69,6 +77,8 @@ class Hands:
     def _event(self, method, signature, *values):
         if not self.live:
             raise Stopped
+        if not self._allowed():
+            raise TakenOver("Mouse and keyboard were turned off.")
         if self.obstacle:
             raise TakenOver(self.obstacle)
         self._send(method, signature, *values)
@@ -100,9 +110,9 @@ class Hands:
         for n in range(1, steps + 1):
             t = n / steps
             t = t * t * (3 - 2 * t)  # ease in and out
+            self._path.append((monotonic(), self.position))
             self.position = tuple(a + (b - a) * t for a, b in zip(start, target))
             self._event("NotifyPointerMotionAbsolute", "dd", *self.position)
-            self.moved = self.last
             await self._sleep(STEP)
 
     async def click(self, button=LEFT, count=1):

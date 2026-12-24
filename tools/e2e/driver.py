@@ -13,29 +13,28 @@ loader = importlib.machinery.SourceFileLoader("app_main", "/app/bin/voice-speed"
 spec = importlib.util.spec_from_loader("app_main", loader)
 app_main = importlib.util.module_from_spec(spec)
 loader.exec_module(app_main)
+from time import monotonic
+
 from gi.repository import Adw, GLib
 
 from store import Choice, Provider
+from voice import Recorder
 
 plan = json.loads(os.environ["PLAN"])
 
 
-class Recorder:
-    live = False
-
-    def cancel(self):
-        pass
-
-
 def activate(app):
-    window = app_main.Window(app)
+    # Never a real microphone. "talk" sends a test tone instead.
+    window = app_main.Window(app, recorder=Recorder("audiotestsrc is-live=true"))
     settings = window.store.settings
-    if not settings.providers:
+    if not settings.providers and plan.get("show") != "start":
         server = Provider("Fake", f"http://127.0.0.1:{plan['port']}/v1")
         settings.providers.append(server)
         settings.roles["actor"] = [Choice(server.id, "fake-vision")]
         if plan.get("judge"):
             settings.roles["judge"] = [Choice(server.id, "fake-judge")]
+        if plan.get("talk"):
+            settings.roles["speech"] = [Choice(server.id, "fake-ears")]
     settings.whole_screen = plan["scope"] == "screen"
     settings.mode = plan.get("mode", "supervised")
     window.store.save()
@@ -61,14 +60,18 @@ def activate(app):
         print("SUBMIT", window.submit("Practice"), flush=True)
         return False
 
+    handled = []
+
     def watch():
-        if window.approval:
-            popup, answer, _code = window.approval
-            print("POPUP active", popup.is_active(), flush=True)
-            if plan.get("by_hand"):
-                return False
-            GLib.timeout_add(1600, lambda: answer.done() or answer.set_result(plan.get("allow", True)))
-            return False if plan.get("once") else GLib.timeout_add(3000, watch) and False
+        asked = window.approval
+        if asked and asked not in handled:
+            handled.append(asked)
+            early = monotonic() < asked.opens
+            print("POPUP active", asked.window.is_active(), flush=True)
+            window.decide(True)
+            print("EARLY YES", "ignored" if early and not asked.answer.done() else "COUNTED or not early", flush=True)
+            if not plan.get("by_hand"):
+                GLib.timeout_add(1600, lambda: window.decide(plan.get("allow", True)) or False)
         return True
 
     def finished():
@@ -81,7 +84,17 @@ def activate(app):
             window.waiting.set_result("")
         return True
 
-    GLib.timeout_add(1200, begin)
+    if plan.get("talk"):
+        for at, pressed in ((1200, True), (2400, False)):
+            GLib.timeout_add(at, lambda pressed=pressed: window._shortcut("talk", pressed) or print(
+                "STATE", window.current, window.detail_label.get_label(), flush=True) or False)
+    elif plan.get("show") == "settings":
+        GLib.timeout_add(1200, lambda: window.open_settings() or False)
+        GLib.timeout_add(6000, lambda: app.quit() or False)
+    elif plan.get("show") == "start":
+        GLib.timeout_add(6000, lambda: app.quit() or False)
+    else:
+        GLib.timeout_add(1200, begin)
     GLib.timeout_add(100, watch)
     GLib.timeout_add(500, finished)
     if plan.get("stop_after"):

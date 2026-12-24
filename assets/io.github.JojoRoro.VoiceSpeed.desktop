@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Speed
+Comment=An agent that uses your desktop for you
+Exec=voice-speed
+Icon=io.github.JojoRoro.VoiceSpeed
+Categories=Utility;
+# Only gives notifications and dialogs a name and icon. start.sh opens the app without
+# accessibility access, which a menu entry cannot do.
+NoDisplay=true

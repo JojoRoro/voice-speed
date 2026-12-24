@@ -244,9 +244,10 @@ async def _read_chat(stream, key, first, elapsed, plain):
 
 
 class Client:
-    def __init__(self, store, on_active=lambda role, provider, model: None, clock=time.monotonic):
+    def __init__(self, store, on_active=lambda role, provider, model: None, clock=time.monotonic, consent=None):
         self.store = store
         self.on_active = on_active
+        self.consent = consent  # async (role, provider) -> bool, asked before anything is sent for a task
         self.clock = clock
         self.session = Soup.Session(user_agent="voice-speed")
         self.cooldown = {}
@@ -372,27 +373,35 @@ class Client:
     async def transcribe(self, wav):
         return await self._try_choices("speech", lambda p, c, backup: self._speech(p, c, wav))
 
-    def _resting(self, choice):
-        provider = self.store.provider(choice.provider)
+    def _resting(self, choice, provider):
         return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()
+
+    def _usable(self, role, choice, provider, local):
+        """Settings can change while an earlier model is still answering, so this is checked right before use."""
+        settings = self.store.settings
+        return (choice in settings.roles[role] and provider in settings.providers
+                and (not local or settings.remote_backup[role] is True
+                     or _destination(provider).where == address.HERE))
 
     async def _try_choices(self, role, attempt):
         settings = self.store.settings
-        choices = settings.roles[role]
+        # Copies keep each destination fixed, even while a screenshot is built or a key is unlocked.
+        choices = [(choice, replace(self.store.provider(choice.provider))) for choice in settings.roles[role]]
         if not choices:
             raise ModelError("No model is set up for this job.")
-        local = _destination(self.store.provider(choices[0].provider)).where == address.HERE
+        local = _destination(choices[0][1]).where == address.HERE
         tried = []
         last = ModelError("No model could be used.")
-        allowed = [c for c in choices if not local or settings.remote_backup[role] is True
-                   or _destination(self.store.provider(c.provider)).where == address.HERE]
         # With nothing else left, waiting out a cooldown would only delay the user.
-        resting = all(self._resting(c) for c in allowed)
-        for index, choice in enumerate(choices):
-            # Keep the destination fixed while building a screenshot or unlocking a key.
-            provider = replace(self.store.provider(choice.provider))
+        resting = all(self._resting(c, p) for c, p in choices if self._usable(role, c, p, local))
+        for index, (choice, provider) in enumerate(choices):
             target = _destination(provider)
-            if choice not in allowed or (self._resting(choice) and not resting):
+            if not self._usable(role, choice, provider, local) or (self._resting(choice, provider) and not resting):
+                continue
+            if self.consent and not await self.consent(role, provider):
+                last = ModelError(f"You did not allow sending to {provider.name}.")
+                continue
+            if not self._usable(role, choice, provider, local):
                 continue
             identity = (provider.id, target.url, choice.model)
             tried.append(f"{provider.name} ({choice.model})")

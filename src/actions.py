@@ -73,7 +73,9 @@ def one_object(text):
     text = text.strip()
     if len(text) > 8000:
         raise Rejected("The reply is too long.")
-    fenced = re.fullmatch(r"```(?:json)?\s*\n(.*)\n\s*```", text, re.DOTALL)
+    first, _, rest = text.partition("\n")
+    if first.rstrip() in ("```", "```json") and rest.endswith("```"):
+        text = rest[:-3]
 
     def unique(pairs):
         if len({k for k, _ in pairs}) != len(pairs):
@@ -84,7 +86,7 @@ def one_object(text):
         raise Rejected(f"{name} is not a number.")
 
     try:
-        value = json.loads(fenced[1] if fenced else text, object_pairs_hook=unique, parse_constant=constant)
+        value = json.loads(text, object_pairs_hook=unique, parse_constant=constant)
     except Rejected:
         raise
     except (ValueError, RecursionError):
@@ -205,11 +207,12 @@ def describe(action):
         case "right_click":
             return f"Right-click {target}"
         case "drag":
-            return f"Drag {target} to a point {place(a.to_x, a.to_y)}"
+            return f"Drag {target} to a point {place(a.to_x, a.to_y)} (x {a.to_x:g}, y {a.to_y:g})"
         case "scroll":
-            return f"Scroll {a.direction} {at}"
+            return f"Scroll {a.direction} {at}, {a.amount} steps"
         case "type":
-            text = a.text.replace("\n", "⏎").replace("\t", "⇥")
+            # A real line break follows the sign, so it cannot be confused with the character itself.
+            text = "•••" if is_secret(a) else a.text.replace("\n", "⏎\n").replace("\t", "⇥\t")
             first = f"Click {target}, then type" if at else "Type"
             return f"{first} “{text}”" + (" and press Enter" if a.enter else "")
         case "key":
@@ -240,6 +243,16 @@ echo cat ls cd touch mkdir rmdir find grep sed awk tar unzip nohup xdg-open kwri
 dbus-send passwd useradd usermod visudo nano vim vi tee xargs env alias history shutdown reboot""".split())
 
 
+# The model names the target and the risk itself, so telling words count whatever risk it claims.
+TELLING = re.compile(r"\b(send|submit|post|publish|reply|share|invite|buy|order|purchase|check ?out|pay|donate|transfer|book"
+                     r"|subscribe|delete|remove|erase|discard|trash|format|reset|overwrite|replace|uninstall|install|sign.?(in|up|out)"
+                     r"|log.?(in|out)|allow|accept|agree|authori[sz]e|grant|confirm|approve|run|execute|shut ?down|restart|reboot"
+                     r"|(ab)?senden|abschicken|veröffentlichen|posten|teilen|einladen|kaufen|bestellen|(be)?zahlen|spenden"
+                     r"|überweisen|buchen|abonnieren|löschen|entfernen|verwerfen|papierkorb|formatieren|zurücksetzen"
+                     r"|überschreiben|ersetzen|(de)?installieren|anmelden|abmelden|einloggen|registrieren|zulassen|erlauben"
+                     r"|akzeptieren|zustimmen|bestätigen|freigeben|ausführen|herunterfahren|neu ?starten)\b", re.IGNORECASE)
+
+
 def looks_like_command(text):
     for line in text.splitlines():
         words = line.strip().lstrip("$#> ").split()
@@ -261,8 +274,10 @@ def must_ask(action):
     if action.kind == "key":
         keys = tuple(k.lower() for k in action.keys)
         modifiers, last = set(keys[:-1]), keys[-1]
-        if last == "enter":
+        if last == "enter" or keys in (("ctrl", "m"), ("ctrl", "j")):
             reasons.append("Enter can submit or run something")
+        if last == "space" and not modifiers:
+            reasons.append("Space can press the selected button")
         if "super" in modifiers or {"ctrl", "alt"} <= modifiers or keys == ("alt", "f2"):
             reasons.append("this shortcut controls the desktop")
         if last == "delete" and modifiers:
@@ -271,6 +286,9 @@ def must_ask(action):
             reasons.append("this can close a window or app")
         if keys in PASTING:
             reasons.append("this pastes whatever is on the clipboard")
+    if action.kind in ("click", "double_click", "drag"):
+        if word := TELLING.search(f"{action.target} {action.note}"):
+            reasons.append(f"“{word[0]}” sounds like something you should decide")
     if action.kind == "type":
         if action.enter or "\n" in action.text:
             reasons.append("Enter can submit or run something")

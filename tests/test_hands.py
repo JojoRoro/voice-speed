@@ -112,6 +112,40 @@ class HandsTests(unittest.TestCase):
         with self.assertRaises(TakenOver):
             self.run_(self.hands.type("a"))
 
+    def test_taking_the_mouse_during_a_drag(self):
+        def report():
+            self.now += .016
+            if len(self.sent) == 12:
+                self.hands.seen((900, 20))
+        send = self.hands._send
+        self.hands._send = lambda *values: (send(*values), report())
+        with self.assertRaises(TakenOver):
+            self.run_(self.hands.drag((10, 10)))
+        self.assertEqual(self.pressed(), [])
+        self.assertEqual(self.sent[-1], ("PointerButton", 272, UP))
+
+    def test_own_movements_are_not_the_users(self):
+        reports = []
+
+        def send(method, signature, *values):
+            self.now += .016
+            if "Motion" in method:
+                reports.append(values)
+            if len(reports) > 4:
+                self.hands.seen(tuple(round(v) for v in reports[-5]))  # late and rounded
+        self.hands._send = send
+        self.run_(self.hands.travel((900, 400)))
+        self.run_(self.hands.travel((20, 30)))
+        self.assertIsNone(self.hands.obstacle)
+
+    def test_turned_off(self):
+        allowed = [True]
+        self.hands = Hands(self.send, (1000, 500), 900, 40, sleep=soon, allowed=lambda: allowed[0])
+        self.after = 1, lambda: allowed.clear() or allowed.append(False)
+        with self.assertRaises(TakenOver):
+            self.run_(self.hands.press(["ctrl", "a"]))
+        self.assertEqual((self.pressed(), len(self.sent)), ([], 2))
+
 
 if __name__ == "__main__":
     unittest.main()

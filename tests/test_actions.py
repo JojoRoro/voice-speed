@@ -62,7 +62,7 @@ class ApprovalTests(unittest.TestCase):
     def test_the_model_can_only_add_approvals(self):
         self.assertTrue(must_ask(click(risk="pay")))
         self.assertTrue(must_ask(make(action="click", x=1, y=1, target="OK")))  # no risk given
-        for keys in (["enter"], ["shift", "enter"], ["super", "a"], ["super", "enter"], ["ctrl", "alt", "t"], ["alt", "f4"],
+        for keys in (["enter"], ["shift", "enter"], ["super", "a"], ["super", "enter"], ["space"], ["ctrl", "m"], ["ctrl", "J"], ["ctrl", "alt", "t"], ["alt", "f4"],
                      ["ctrl", "w"], ["ctrl", "q"], ["shift", "delete"], ["ctrl", "v"], ["shift", "insert"],
                      ["alt", "f2"]):
             self.assertTrue(must_ask(make(action="key", keys=keys, risk="none")), keys)
@@ -87,7 +87,22 @@ class ApprovalTests(unittest.TestCase):
 
     def test_descriptions_show_everything_typed(self):
         action = make(action="type", text="a\nb\tc", x=10, y=990, target="Chat", enter=True)
-        self.assertEqual(describe(action), "Click “Chat” at the bottom left, then type “a⏎b⇥c” and press Enter")
+        self.assertEqual(describe(action), "Click “Chat” at the bottom left, then type “a⏎\nb⇥\tc” and press Enter")
+        secret = make(action="type", text="hunter2", x=1, y=1, target="Password")
+        self.assertNotIn("hunter2", describe(secret))
+        self.assertIn("7 steps", describe(make(action="scroll", x=1, y=1, direction="up", amount=7)))
+        self.assertIn("(x 3, y 4)", describe(make(action="drag", x=1, y=1, to_x=3, to_y=4, target="File")))
+
+    def test_telling_words_count_whatever_the_model_claims(self):
+        for target in ("Send", "Buy now", "Delete file", "Sign in", "Allow", "Löschen", "Absenden", "Jetzt bezahlen"):
+            self.assertTrue(must_ask(click(target=target)), target)
+        for target in ("Search button", "Next page", "Paypal logo", "Suchen"):
+            self.assertFalse(must_ask(click(target=target)), target)
+        self.assertTrue(must_ask(click(note="This will send the mail")))
+
+    def test_a_broken_fence_costs_no_time(self):
+        with self.assertRaises(Rejected):
+            parse("```json" + "\n" * 7000 + "x")
 
 
 if __name__ == "__main__":

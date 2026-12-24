@@ -1,11 +1,17 @@
 #!/usr/bin/python3 -B
 """The window, and the session that ties screen, input, models and microphone together."""
 
+from access import APP_ID, inspect_access, shut_out_x11
+
+X11_OUT = shut_out_x11()  # first, before anything starts a thread
+
 import asyncio
+from dataclasses import dataclass
 import os
 import secrets
 import sys
 import time
+from time import monotonic
 
 import gi
 
@@ -13,7 +19,6 @@ gi.require_version("Adw", "1")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from access import APP_ID, inspect_access
 import actions
 from agent import Agent, Problem
 from eyes import Eyes
@@ -48,18 +53,28 @@ def symbol(char):
     return actions.character(char) if char in "\n\t" else Gdk.unicode_to_keyval(ord(char))
 
 
+@dataclass
+class Approval:
+    """One question about one action. A yes only counts between `opens` and `ends`."""
+    window: Gtk.Window
+    answer: asyncio.Future
+    code: str
+    opens: float
+    ends: float
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, store=None, recorder=None):
         super().__init__(application=app, title="Voice Speed", default_width=460, default_height=640)
         self.store = store or Store(os.path.join(GLib.get_user_config_dir(), "settings.json"), Vault())
-        self.client = Client(self.store, self.active_model)
+        self.client = Client(self.store, self.active_model, consent=self.consent)
         self.recorder = recorder or Recorder()
-        self.access, self.details = inspect_access()
+        self.access, self.details = inspect_access(X11_OUT)
         self.portal = self.eyes = self.hands = self.agent = self.task = None
         self.scope = None  # of the open session
         self.keys = {}  # shortcut name -> key description
         self.waiting = None  # future for an answer from the user
-        self.approval = None  # (window, future, code) while an action needs approval
+        self.approval = None  # Approval while an action needs one
         self.entries = []  # (time, kind, text), the session log
         self.past = []  # what earlier tasks in this session did
         self.talking = None  # task that turns speech into text
@@ -250,8 +265,14 @@ class Window(Adw.ApplicationWindow):
     def answered(self, reply):
         """A notification button was pressed."""
         code, _, answer = reply.partition(" ")
-        if self.approval and secrets.compare_digest(code, self.approval[2]) and not self.approval[1].done():
-            self.approval[1].set_result(answer == "yes")
+        if self.approval and secrets.compare_digest(code, self.approval.code):
+            self.decide(answer == "yes")
+
+    def decide(self, yes):
+        """Answer the waiting approval. A yes that was on its way before, or comes too late, does not count."""
+        a = self.approval
+        if a and not a.answer.done() and (not yes or a.opens <= monotonic() < a.ends):
+            a.answer.set_result(yes)
 
     # Requests
 
@@ -307,8 +328,9 @@ class Window(Adw.ApplicationWindow):
         settings = self.store.settings
         if scope == "screen" and not settings.whole_screen:
             return False
-        if not await self._disclose(scope):
+        if not await self._disclose(scope) or scope == "screen" and not settings.whole_screen:
             return False
+        self.scope = scope
         self.state("sharing", "Choose the shortcuts and what to share in your desktop’s dialogs.")
         loop = asyncio.get_running_loop()
         opened = loop.create_future()
@@ -343,15 +365,11 @@ class Window(Adw.ApplicationWindow):
                 else:
                     opened.set_result((fd, node, properties))
 
-            if scope == "screen":
-                portal.watch_lock(lambda: portal.share("screen", shared))
-            else:
-                portal.share("window", shared)
+            portal.watch_lock(lambda: portal.share(scope, shared))
             fd, node, properties = await opened
         except Problem:
             self._close_session()
             raise
-        self.scope = scope
         size = properties.get("size")
         self.eyes = Eyes(fd, node, size, self._picture if scope == "window" else None, self._pointer, self.stop)
         await self.eyes.start()
@@ -363,7 +381,8 @@ class Window(Adw.ApplicationWindow):
                 raise Problem("The desktop did not say how large the shared screen is.")
             self.hands = Hands(lambda method, signature, *values:
                                portal.send_input(node, method, signature, *values),
-                               size, settings.pointer_speed, settings.typing_delay, symbol)
+                               size, settings.pointer_speed, settings.typing_delay, symbol,
+                               allowed=lambda: settings.whole_screen and settings.mode != "look")
         self.log("session", "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
                  "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
         return True
@@ -389,6 +408,23 @@ class Window(Adw.ApplicationWindow):
                                    text, "Share"):
             return False
         settings.disclosed += unknown
+        self.store.save()
+        return True
+
+    async def consent(self, role, provider):
+        """Asked before every request. True once the user knows that this server receives this kind of data."""
+        kind = "voice" if role == "speech" else "screenshots"
+        entry = f"{provider.address.origin} {kind}"
+        if entry in self.store.settings.disclosed:
+            return True
+        where = f"{provider.name} ({provider.address.origin}, {provider.address.where})"
+        self.notify_user("A question before sending", f"Send to {provider.name}?")
+        if not await self._confirm(
+                "Send your voice?" if kind == "voice" else "Send pictures to another model?",
+                f"{where} turns your recordings into text. This app does not save them." if kind == "voice" else
+                f"{where} receives pictures of what you share and your requests.", "Send"):
+            return False
+        self.store.settings.disclosed.append(entry)
         self.store.save()
         return True
 
@@ -419,18 +455,24 @@ class Window(Adw.ApplicationWindow):
 
     # What the agent needs from the user
 
-    async def approve(self, text, reasons):
-        """True, False, or None without an answer. Input is impossible while this waits."""
+    async def approve(self, text, reasons, spot=None):
+        """True, False, or None without an answer. Input is impossible while this waits.
+
+        `spot` is a picture of the place in question.
+        """
         answer = asyncio.get_running_loop().create_future()
         window = Adw.Window(title="Allow this action?", default_width=420, resizable=False,
                             application=self.get_application())
         code = secrets.token_hex(16)
-        self.approval = window, answer, code
+        self.approval = Approval(window, answer, code, monotonic() + 1, monotonic() + PATIENCE)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20,
                       margin_top=4, margin_bottom=20)
         words = Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, css_classes=["title-4"])
         box.append(Gtk.ScrolledWindow(child=words, propagate_natural_height=True, max_content_height=260,
                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
+        if spot:
+            box.append(Gtk.Picture(paintable=spot, content_fit=Gtk.ContentFit.CONTAIN, height_request=150,
+                                   alternative_text="The place on the screen, with a red frame"))
         why = "; ".join(reasons)
         box.append(Gtk.Label(label=why[0].upper() + why[1:] + ".", xalign=0, wrap=True, css_classes=["dim-label"]))
         hint = Gtk.Label(xalign=0, wrap=True, css_classes=["caption", "dim-label"])
@@ -445,28 +487,24 @@ class Window(Adw.ApplicationWindow):
         view.add_top_bar(Adw.HeaderBar())
         window.set_content(view)
 
-        def decide(value):
-            if not answer.done():
-                answer.set_result(value)
-
-        no.connect("clicked", lambda *_: decide(False))
-        yes.connect("clicked", lambda *_: decide(True))
-        window.connect("close-request", lambda *_: decide(False))
+        no.connect("clicked", lambda *_: self.decide(False))
+        yes.connect("clicked", lambda *_: self.decide(True))
+        window.connect("close-request", lambda *_: self.decide(False))
         keys = Gtk.ShortcutController()
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
-                                           Gtk.CallbackAction.new(lambda *_: decide(False) or True)))
+                                           Gtk.CallbackAction.new(lambda *_: self.decide(False) or True)))
         window.add_controller(keys)
         window.set_focus(no)
         window.present()
         self.notify_user("Allow this action?", f"{text}\n{why[0].upper()}{why[1:]}.", code)
         shortcut = f" {self.keys['allow']} also allows it." if "allow" in self.keys else ""
         try:
-            for left in range(PATIENCE, 0, -1):
-                hint.set_label(f"No answer in {left} seconds means no.{shortcut}")
-                done, _ = await asyncio.wait({answer}, timeout=1)
+            while (left := self.approval.ends - monotonic()) > 0:
+                hint.set_label(f"No answer in {left:.0f} seconds means no.{shortcut}")
+                yes.set_sensitive(monotonic() >= self.approval.opens)
+                done, _ = await asyncio.wait({answer}, timeout=min(1, left))
                 if done:
                     return answer.result()
-                yes.set_sensitive(True)  # a click that was already on its way must not count
             return None
         finally:
             self.approval = None
@@ -507,7 +545,7 @@ class Window(Adw.ApplicationWindow):
                                    "limits again? You can change them in the settings.", "Continue")
 
     def has_focus(self):
-        return self.is_active() or bool(self.approval and self.approval[0].is_active())
+        return self.is_active() or bool(self.approval and self.approval.window.is_active())
 
     def untypeable(self, text):
         """The first character that the current keyboard layout cannot produce, or None."""
@@ -528,17 +566,14 @@ class Window(Adw.ApplicationWindow):
 
     def _shortcut(self, name, pressed):
         if name == "allow" and pressed and self.approval and not self.hands.busy:
-            answer = self.approval[1]
-            if not answer.done():
-                answer.set_result(True)
+            self.decide(True)
         elif name == "talk" and self.store.settings.roles["speech"]:
             self.mic.set_active(pressed)
 
     def _listen(self):
         if self.talking or self.recorder.live:
             return
-        if self.agent:
-            self.agent.pausing = False
+        self.meant_for = self.task, self.waiting
         try:
             self.recorder.start()
         except RuntimeError as error:
@@ -558,23 +593,14 @@ class Window(Adw.ApplicationWindow):
 
     async def _recognise(self, sound):
         try:
-            choice = self.store.settings.roles["speech"][0]
-            provider = self.store.provider(choice.provider)
-            entry = f"{provider.address.origin} voice"
-            if entry not in self.store.settings.disclosed:
-                if not await self._confirm("Send your voice?", f"{provider.name} ({provider.address.origin}, "
-                                           f"{provider.address.where}) turns your recordings into text. "
-                                           "They are not saved by this app.", "Send"):
-                    return
-                self.store.settings.disclosed.append(entry)
-                self.store.save()
             text = (await self.client.transcribe(sound)).strip()
             if not text:
                 self.log("problem", "No speech was recognised.")
                 return
             self.entry.set_text(text)  # always shown
-            # Step by step: the user confirms the text with the button. "Stop" always counts.
-            if self.store.settings.mode != "step" or text.lower().strip(" .!") in ("stop", "stopp"):
+            # Step by step, or when the situation changed meanwhile, the user presses the button.
+            same = self.meant_for == (self.task, self.waiting)
+            if text.lower().strip(" .!") in ("stop", "stopp") or same and self.store.settings.mode != "step":
                 self._submitted()
         except ModelError as error:
             self.log("problem", str(error))
@@ -637,10 +663,12 @@ class Window(Adw.ApplicationWindow):
 
     def _settings_changed(self):
         settings = self.store.settings
+        if self.scope == "screen" and not settings.whole_screen:
+            self.stop("Whole-screen control was turned off")
         if self.hands:
             self.hands.speed, self.hands.delay = settings.pointer_speed, settings.typing_delay / 1000
-            if not settings.whole_screen:
-                self.stop("Whole-screen control was turned off")
+            if settings.mode == "look" and self.hands.busy:
+                self.hands.interrupt("Look only was turned on.")
         if not settings.whole_screen:
             self.scope_choice.set_selected(0)
         elif not self.portal and settings.whole_screen != getattr(self, "_whole", False):

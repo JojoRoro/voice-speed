@@ -46,12 +46,12 @@ allow=Meta+Shift+Return,Meta+Shift+Return,Allow the action shown
 stop=Meta+Shift+Backspace,Meta+Shift+Backspace,Stop the agent
 talk=Meta+Shift+Space,Meta+Shift+Space,Hold to talk
 CONF
-printf '[Wallet]\nEnabled=false\nFirst Use=false\n' > "$HIDDEN/config/kwalletrc"
+printf '[Wallet]\nEnabled=%s\nFirst Use=false\n' "${WALLET:-false}" > "$HIDDEN/config/kwalletrc"
 env -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_RUNTIME_DIR -u PULSE_SERVER -u PULSE_RUNTIME_PATH \
     HOME="$HIDDEN/home" XDG_RUNTIME_DIR="$HIDDEN/run" XDG_CONFIG_HOME="$HIDDEN/config" \
     XDG_DATA_HOME="$HIDDEN/data" XDG_CACHE_HOME="$HIDDEN/cache" XDG_STATE_HOME="$HIDDEN/state" \
     FLATPAK_USER_DIR="$HIDDEN/flatpak" KWIN_SCREENSHOT_NO_PERMISSION_CHECKS=1 \
     timeout "${LIMIT:-180}" dbus-run-session -- kwin_wayland --virtual --no-lockscreen --socket hidden \
-    --width "${WIDTH:-1280}" --height "${HEIGHT:-800}" --scale "${SCALE:-1}" \
+    ${XWAYLAND:+--xwayland} --width "${WIDTH:-1280}" --height "${HEIGHT:-800}" --scale "${SCALE:-1}" \
     --exit-with-session "$PWD/tools/hidden-desktop.sh --inside $*" > "$HIDDEN/kwin.log" 2>&1 || true
 exit "$(cat "$HIDDEN/status" 2> /dev/null || echo 1)"

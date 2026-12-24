@@ -39,6 +39,9 @@ class Picture:
     def jpeg(self, longest=1600):
         return b"picture %d" % self.number
 
+    def marked(self, x, y):
+        return "marked", x, y
+
     def closer(self, x, y):
         return b"closer", [0, 0, 250, 250]
 
@@ -50,6 +53,7 @@ class World:
         self.script = [s if isinstance(s, str) else json.dumps(s) for s in script]
         self.judge, self.planner = list(judge or ()), planner
         self.events, self.lines, self.stories, self.asked, self.approvals = [], [], [], [], []
+        self.spots = []
         self.now, self.dead, self.on_event = 0.0, False, None
         self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
         self.latest, self.pointer = Picture(0), (500, 500)
@@ -98,7 +102,8 @@ class World:
     def log(self, kind, text):
         self.lines.append((kind, text))
 
-    async def approve(self, text, reasons):
+    async def approve(self, text, reasons, spot):
+        self.spots.append(spot)
         self.approvals.append((text, reasons, len(self.events)))
         return self.decisions.pop(0) if self.decisions else True
 
@@ -183,6 +188,31 @@ class ActingTests(unittest.TestCase):
         self.assertEqual(world.events, [])
         self.assertIn("changed at the target", world.logged("result")[0])
 
+    def test_popup_while_the_pointer_travels(self):
+        world, real = World(click(), DONE), module.changed
+        with patch.object(module, "changed", lambda a, b: .9 if world.pointer == (300, 400) else real(a, b)):
+            world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("changed at the target", world.logged("result")[0])
+
+    def test_another_window_before_a_key(self):
+        world = World({"action": "key", "keys": ["a"], "risk": "none"}, DONE)
+        with patch.object(module, "cells", lambda a, b: set(range(100)) if a is not b else set()):
+            world.agent._look = lambda looks=iter(range(9)): Picture(next(looks))
+            world.agent.loops.moving = set()
+            with patch.object(Agent, "_share", return_value=.5):
+                world.run()
+        self.assertEqual(world.events, [])
+        self.assertIn("much of the screen changed", world.logged("result")[0])
+
+    def test_a_dialog_while_typing(self):
+        world = World({"action": "type", "text": "a" * 40, "risk": "none"}, DONE)
+        shares = iter([0, 0, .9])
+        with patch.object(Agent, "_share", lambda *_: next(shares, 0)):
+            world.run()
+        self.assertEqual(len(world.events), 2 * 24)
+        self.assertIn("while typing", world.logged("paused")[0])
+
     def test_the_user_takes_the_mouse(self):
         world = World(click(), DONE)
 
@@ -208,6 +238,11 @@ class ActingTests(unittest.TestCase):
         self.assertEqual(world.events, [])
         self.assertTrue(any("yourself" in question for question in world.asked))
 
+    def test_secrets_are_not_logged(self):
+        world = World({"action": "type", "text": "hunter2", "x": 1, "y": 1, "target": "Password", "risk": "none"}, DONE)
+        world.run()
+        self.assertNotIn("hunter2", str(world.lines) + str(world.stories))
+
 
 class ApprovalTests(unittest.TestCase):
     def test_nothing_happens_before_the_answer(self):
@@ -216,6 +251,7 @@ class ApprovalTests(unittest.TestCase):
         (text, reasons, before), = world.approvals
         self.assertEqual((text, before), ("Click “Button” at the left", 0))
         self.assertEqual(world.events, PRESSES)
+        self.assertEqual(world.spots, [("marked", 300, 400)])
 
     def test_no_and_no_answer(self):
         world = World(*[click(risk="send")] * 3, DONE)
@@ -293,6 +329,11 @@ class LimitTests(unittest.TestCase):
         world.run()
         self.assertEqual((world.asked, len(world.stories)), (["1 minutes"], 6))
 
+    def test_an_expensive_reply_is_not_acted_on(self):
+        world = World(click(), DONE, usd=.005, judge=["{}"])
+        self.assertEqual(world.run(), "Stopped at the limit.")
+        self.assertEqual((world.events, len(world.stories)), ([], 1))
+
     def test_continue(self):
         world = World(*[{"action": "look"}] * 3, DONE, steps=2)
         world.go_on = True
@@ -302,11 +343,17 @@ class LimitTests(unittest.TestCase):
     def test_waiting_for_the_user_costs_no_time(self):
         world = World(click(risk="send"), {"action": "look"}, DONE, minutes=1)
 
-        async def slow(text, reasons):
+        async def slow(text, reasons, spot):
             world.now += 600
             return True
         world.approve = slow
         self.assertEqual(world.run(), "Finished")
+
+    def test_long_questions_do_not_hide_the_answer(self):
+        world = World({"action": "ask", "text": "a" * 900}, *[{"action": "look"}] * 25, DONE)
+        world.answers = ["Blue " + "b" * 700]
+        world.run()
+        self.assertIn("The user answered: Blue " + "b" * 700, world.stories[-1][1])
 
     def test_the_user_adds_something(self):
         world = World({"action": "look"}, DONE)

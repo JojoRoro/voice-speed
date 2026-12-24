@@ -56,6 +56,22 @@ class Picture:
         return b"".join(self.data[row * self.stride + left * 4:row * self.stride + right * 4]
                         for row in range(top, bottom))
 
+    def marked(self, x, y, width=400, height=170):
+        """The surroundings of a point with a red frame around it, to show in an approval."""
+        width, height = min(width, self.width), min(height, self.height)
+        across, down = int(x / 1000 * self.width), int(y / 1000 * self.height)
+        left = min(max(int(x / 1000 * self.width - width / 2), 0), self.width - width)
+        top = min(max(int(y / 1000 * self.height - height / 2), 0), self.height - height)
+        pixels = bytearray(self.patch(x, y, width, height))
+        red = b"\x20\x20\xff\xff" if self.format.startswith("B") else b"\xff\x20\x20\xff"
+        for row in range(height):
+            for column in range(width):
+                away = max(abs(column + left - across), abs(row + top - down))
+                if 13 <= away <= 15:
+                    at = (row * width + column) * 4
+                    pixels[at:at + 4] = red
+        return Gdk.MemoryTexture.new(width, height, FORMATS[self.format], GLib.Bytes.new(bytes(pixels)), width * 4)
+
     def _convert(self, caps, data=None, width=None, height=None):
         width, height = width or self.width, height or self.height
         buffer = Gst.Buffer.new_wrapped(data or self.data)

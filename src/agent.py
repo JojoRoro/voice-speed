@@ -15,9 +15,14 @@ from time import monotonic
 from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse
 from hands import NEAR, RIGHT, TakenOver
 import prompts
-from vision import Loops, cells, changed
+from vision import CELLS, Loops, cells, changed
 
 VERDICTS = ("progress", "stuck", "done", "not done", "risky")
+MUCH, MOST = .1, .4  # shares of the screen that changed
+
+
+class Said(str):
+    """A note with the user's own words. These are always kept."""
 
 
 class Problem(Exception):
@@ -44,14 +49,14 @@ class Agent:
 
     def tell(self, text):
         """The user adds something while the task runs."""
-        self.notes.append(f"The user adds: {text}")
+        self.notes.append(Said(f"The user adds: {text}"))
 
     async def run(self):
         """Returns the closing text. Raises Problem or models.ModelError."""
         while True:
             if self.pausing:
                 await self._pause("Paused by you.")
-            if not await self._within_limits():
+            if not await self._within_limits(self.steps):
                 return "Stopped at the limit."
             self.steps += 1
             try:
@@ -62,6 +67,8 @@ class Agent:
                 await self._trouble(self.loops.reject())
                 continue
             if action.kind in INPUT:
+                if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
+                    return "Stopped at the limit."
                 await self._act(action)
                 if self.steps % 5 == 0:
                     await self._routine_check()
@@ -100,7 +107,9 @@ class Agent:
         return self.eyes.latest
 
     def _story(self):
-        lines = [note[:600] for note in self.notes[-20:]]
+        recent = len(self.notes) - 20
+        lines = [note if isinstance(note, Said) else note[:600]
+                 for n, note in enumerate(self.notes) if n >= recent or isinstance(note, Said)]
         return "\n".join(f"- {line}" for line in lines) or "- Nothing yet"
 
     async def _actor_messages(self):
@@ -133,7 +142,7 @@ class Agent:
 
     async def _judge(self, extra=""):
         """Returns (verdict, reason), or None when there is no usable judge."""
-        if not self._has("judge"):
+        if not self._has("judge") or self._reached(self.steps - 1):
             return None
         try:
             raw = one_object(await self._ask("judge", lambda: self._side_messages(prompts.JUDGE, extra)))
@@ -155,7 +164,7 @@ class Agent:
         text = describe(action)
         if action.kind == "ask":
             answer = await self._user(self.ui.ask(action.text))
-            self.notes.append(f"You asked: {action.text} The user answered: {answer or 'Continue.'}")
+            self.notes += [f"You asked: {action.text}", Said(f"The user answered: {answer or 'Continue.'}")]
         elif action.kind == "say":
             self.ui.log("say", action.text)
             self.notes.append(f"You told the user: {action.text}")
@@ -232,7 +241,8 @@ class Agent:
         if not reasons:
             return True
         self.ui.state("waiting", text)
-        answer = await self._user(self.ui.approve(text, reasons))
+        spot = self.seen.marked(action.x, action.y) if action.x is not None else None
+        answer = await self._user(self.ui.approve(text, reasons, spot))
         self.ui.log("decision", {True: "Allowed by you", False: "Refused by you"}.get(answer, "No answer in time, so no"))
         if answer:
             self.warning, self.refused = None, 0
@@ -242,7 +252,7 @@ class Agent:
         if self.refused >= 3:
             self.refused = 0
             reply = await self._user(self.ui.ask("You refused several actions. What should I do instead?"))
-            self.notes.append(f"The user says: {reply or 'Continue.'}")
+            self.notes.append(Said(f"The user says: {reply or 'Continue.'}"))
         return False
 
     async def _perform(self, a):
@@ -253,20 +263,30 @@ class Agent:
                     "Click the window you want to use first."), False
         points = [] if a.x is None else [(a.x, a.y)] + ([(a.to_x, a.to_y)] if a.kind == "drag" else [])
         scale = self.seen.width / hands.width
+
+        def moved_on(width, height):
+            """Another window or dialog may have opened since the model decided."""
+            now = self._look()
+            return any(changed(*(p.patch(x, y, int(width * scale), int(height * scale)) for p in (self.seen, now))) > .35
+                       for x, y in points)
+
+        changed_note = "Not done: the screen changed at the target since the last picture.", False
+        if moved_on(120, 60):
+            return changed_note
         now = self._look()
-        for x, y in points:
-            area = (x, y, int(120 * scale), int(60 * scale))
-            if changed(self.seen.patch(*area), now.patch(*area)) > .35:
-                return "Not done: the screen changed at the target since the last picture.", False
         if points:
             now, before = await self._reach(a.x, a.y)
+            if moved_on(300, 200):  # wider, because buttons may light up under the pointer
+                return changed_note
         else:
             await self.sleep(.35)
             before = self._look()
-        if a.kind == "move":
-            return "The pointer is there.", True
         # Whatever changed while nothing was pressed changes by itself, such as a video.
         self.loops.moving = cells(now.thumb(), before.thumb())
+        if a.kind == "move":
+            return "The pointer is there.", True
+        if not points and self._share(self.seen, before) > MUCH:
+            return "Not done: much of the screen changed since the last picture. Check which window is active.", False
 
         if a.kind in ("click", "double_click"):
             await hands.click(count=2 if a.kind == "double_click" else 1)
@@ -283,7 +303,7 @@ class Agent:
                 await self.sleep(.3)
                 if self.ui.has_focus():
                     return "Not done: the click reached the Voice Speed window. Do not use that window.", False
-            await hands.type(a.text)
+            await self._type(a.text)
             if a.enter:
                 await self.sleep(.2)
                 await hands.press(["enter"])
@@ -296,6 +316,17 @@ class Agent:
             near = (a.x, a.y, int(160 * scale), int(100 * scale))
             effect = changed(before.patch(*near), after.patch(*near)) > .002
         return ("Done. The screen changed.", True) if effect else ("Done, but nothing visible changed.", False)
+
+    async def _type(self, text):
+        for start in range(0, len(text), 12):
+            before = self._look()
+            await self.hands.type(text[start:start + 12])
+            if start + 12 < len(text) and self._share(before, self._look()) > MOST:
+                raise TakenOver("Much of the screen changed while typing, so the text could land in the wrong place.")
+
+    def _share(self, before, after):
+        """Share of the screen that differs, without what moves by itself."""
+        return len(cells(before.thumb(), after.thumb()) - self.loops.moving) / CELLS
 
     async def _reach(self, x, y):
         """Move to the target, prove that the pointer is there, and pause before any click.
@@ -356,7 +387,7 @@ class Agent:
             self.notes.append(f"Warning: {problem}. Look closely at the newest picture before the next action.")
         elif self.stage == 2:
             self.notes.append(f"Warning: {problem}. Use a clearly different method now.")
-        elif self.stage == 3 and self._has("planner"):
+        elif self.stage == 3 and self._has("planner") and not self._reached(self.steps - 1):
             try:
                 advice = await self._ask("planner", lambda: self._side_messages(prompts.PLANNER))
             except _model_error() as error:
@@ -368,18 +399,22 @@ class Agent:
         else:
             self.stage = 0
             answer = await self._user(self.ui.ask(f"I am stuck: {problem}. What should I do?"))
-            self.notes.append(f"You were stuck. The user says: {answer or 'Try again.'}")
+            self.notes.append(Said(f"You were stuck. The user says: {answer or 'Try again.'}"))
 
-    async def _within_limits(self):
+    def _reached(self, steps):
+        """The limit that is used up after this many complete steps, or None."""
         s = self.settings
-        minutes = (self.clock() - self.started - self.waited) / 60
-        if self.steps >= s.max_steps:
-            reached = f"{self.steps} steps"
-        elif minutes >= s.max_minutes:
-            reached = f"{s.max_minutes} minutes"
-        elif self.cost >= s.max_usd:
-            reached = f"${self.cost:.2f}"
-        else:
+        if steps >= s.max_steps:
+            return f"{steps} steps"
+        if (self.clock() - self.started - self.waited) / 60 >= s.max_minutes:
+            return f"{s.max_minutes} minutes"
+        if self.cost >= s.max_usd:
+            return f"${self.cost:.2f}"
+        return None
+
+    async def _within_limits(self, steps):
+        reached = self._reached(steps)
+        if not reached:
             return True
         self.ui.log("problem", f"Limit reached: {reached}.")
         if not await self._user(self.ui.more(reached)):

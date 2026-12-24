@@ -1,10 +1,18 @@
-"""Owner-run denial checks inside the installed Flatpak. See MILESTONE-0.md."""
+"""Checks from inside the installed Flatpak that the sandbox denies what it should. Sends no input.
+
+    flatpak run --no-a11y-bus --command=python3 io.github.JojoRoro.VoiceSpeed -B - "$PWD/README.md" < tools/check-sandbox.py
+"""
 
 import configparser
 import os
 from pathlib import Path
 import socket
 import sys
+
+sys.path.insert(0, "/app/bin")
+from access import inspect_access, shut_out_x11
+
+X11_OUT = shut_out_x11()  # exactly as the app does it
 
 from gi.repository import Gio, GLib
 
@@ -45,22 +53,18 @@ def bus_checks(report):
 
 
 def x11_blocked():
-    if os.environ.get("DISPLAY") or os.environ.get("XAUTHORITY"):
+    """Connect and close only. Never send protocol data or input."""
+    if os.environ.get("DISPLAY") or os.environ.get("XAUTHORITY") or any(Path("/tmp/.X11-unix").glob("X*")):
         return False
-    if any(Path("/tmp/.X11-unix").glob("X*")):
-        return False
-    # Try connect-and-close only. Never send protocol data or input.
-    addresses = {prefix + f"/tmp/.X11-unix/X{i}" for i in range(16) for prefix in ("", "\0")}
-    for line in Path("/proc/net/unix").read_text(errors="replace").splitlines():
-        fields = line.split()
-        if len(fields) >= 8 and fields[7].startswith("@/tmp/.X11-unix/X"):
-            addresses.add("\0" + fields[7][1:])
-    for address in addresses:
+    names = {fields[7][1:] for fields in map(str.split, Path("/proc/net/unix").read_text(errors="replace").splitlines())
+             if len(fields) > 7 and fields[7].startswith("@/tmp/.X11-unix/")}
+    print(f"X11 servers running: {len(names)}")
+    for name in names | {"/tmp/.X11-unix/X0"}:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.5)
             try:
-                sock.connect(address)
-            except (PermissionError, FileNotFoundError, ConnectionRefusedError):
+                sock.connect("\0" + name)
+            except (PermissionError, ConnectionRefusedError):
                 continue
             return False
     return True
@@ -79,7 +83,7 @@ def main():
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.optionxform = str
     cfg.read_string(Path("/.flatpak-info").read_text())
-    report("Only Wayland requested", dict(cfg["Context"]) == {"sockets": "wayland;"})
+    report("The app accepts its own permissions", inspect_access(X11_OUT)[0])
     report("Bus restrictions active", all(cfg.getboolean("Instance", k, fallback=False)
                                           for k in ("session-bus-proxy", "system-bus-proxy")))
     try:
@@ -90,7 +94,7 @@ def main():
     else:
         report("Host README inaccessible", False)
     bus_checks(report)
-    report("No accessible local X11 sockets", x11_blocked())
+    report("X11 blocked", x11_blocked())
     print("A missing host service or X server can also explain a denial. No host command was sent.")
     return 0 if all(results) else 1
 
