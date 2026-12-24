@@ -13,5 +13,7 @@ install -m644 src/access.py src/portal.py src/pad.py src/preview.py src/proof.py
 flatpak build-finish --no-inherit-permissions --socket=wayland --command=voice-speed "$work"
 python3 -B tools/check_permissions.py "$manifest" "$work/metadata"
 flatpak build-export .build/repo "$work"
-flatpak build-bundle .build/repo .build/voice-speed.flatpak "$id"
+# The runtime address lets an installer offer GNOME 50 if it is missing.
+flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+    .build/repo .build/voice-speed.flatpak "$id"
 echo "Checked $work/metadata and built .build/voice-speed.flatpak"

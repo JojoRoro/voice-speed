@@ -72,13 +72,13 @@ class Window(Adw.ApplicationWindow):
         body.append(self.info)
         self.controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         body.append(self.controls)
-        self.workspace = Gtk.Button(label="Check workspace", css_classes=["suggested-action", "pill"])
+        self.workspace = Gtk.Button(label="Check workspace", css_classes=["pill"])
         self.workspace.connect("clicked", lambda *_: self.start("monitor"))
-        window = Gtk.Button(label="Share one window", css_classes=["pill"])
+        window = Gtk.Button(label="Share one window", css_classes=["suggested-action", "pill"])
         window.connect("clicked", lambda *_: self.start("window"))
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
-        buttons.append(self.workspace)
         buttons.append(window)
+        buttons.append(self.workspace)
         self.controls.append(buttons)
         self.controls.append(Gtk.Label(
             label="One window is view only. Keys would go to whichever window has focus.",
@@ -107,7 +107,7 @@ class Window(Adw.ApplicationWindow):
         self.controls.set_visible(True)
         self.controls.set_sensitive(self.access)
         self.cancel.set_sensitive(False)
-        self.workspace.set_sensitive(bool(self.size))
+        self.workspace.set_visible(bool(self.size))
         self.verified.set_visible(bool(self.size) and self.checks >= 2)
         self.proof.set_visible(self.verified.get_visible())
         self.verified.set_active(False)
@@ -115,7 +115,7 @@ class Window(Adw.ApplicationWindow):
         if not self.access:
             self.info.set_label("Unexpected access. Sharing disabled. Open the information page for details.")
         elif not self.size:
-            self.info.set_label("Workspace unverified. Only one-window viewing is available.")
+            self.info.set_label("View only. This version cannot click or type on your normal desktop.")
         else:
             self.info.set_label(("Share the workspace, then use the stop shortcut while it has focus.",
                                  "Share again. Focus another desktop window and use the stop shortcut.",
@@ -125,7 +125,7 @@ class Window(Adw.ApplicationWindow):
     def about(self, _button):
         dialog = Adw.AlertDialog(heading="About this app’s access",
                                  body=self.details + "\n\nCheck outside the app with\n"
-                                 f"flatpak info --user --show-permissions {APP_ID}\n\n"
+                                 f"flatpak info --show-permissions {APP_ID}\n\n"
                                  "Run with --no-a11y-bus. This proof has no provider or microphone.")
         dialog.add_response("ok", "Close")
         dialog.present(self)

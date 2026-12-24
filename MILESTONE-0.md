@@ -10,14 +10,15 @@
 | GStreamer element discovery | pipewiresrc, videoconvert and appsink present |
 | Installed desktop interfaces | ScreenCast 5, RemoteDesktop 2, GlobalShortcuts 2 and Inhibit 3 advertised |
 | Local build | Exported a bundle with only the Wayland socket in its permission metadata |
-| Isolated tests | 34 passed in GNOME 50, including cancellation, stale frames, wrong source types, missing stop and lock signals, and scaled synthetic patterns |
+| Isolated tests | 41 passed in GNOME 50, including cancellation, stale frames, wrong source types, missing stop and lock signals, and scaled synthetic patterns |
+| Blue pointer | A private headless KWin 6.6.7 loaded Oxygen_Blue, then the previous theme and size again. Not yet seen on a real screen |
 | Live sandbox, real capture, nested desktop, keyboard, pointer, timing and shortcuts | Pending |
 
 Interface discovery does not demonstrate that a live portal works inside nested KWin. The private bus may receive no global shortcut while another host window has focus. A missing sharing indicator, lock signal or shortcut is a blocking result. Stop at the first failure and report which step failed. Keep the sandbox unchanged.
 
 ## 1. Local install and isolation
 
-Build using the [README](README.md). The first command below installs the local bundle for your account only. It skips downloading dependencies and related packages. The second prints the installed permissions. Expect just the Wayland socket. Flatpak normally proxies accessibility by default, so every supported launch explicitly disables that bus. The app also checks the running instance before it permits sharing.
+Use the bundle from the [README](README.md), or build it. The first command below installs the local bundle for your account only. It skips downloading dependencies and related packages. The second prints the installed permissions. Expect just the Wayland socket. Flatpak normally proxies accessibility by default, so every supported launch explicitly disables that bus. The app also checks the running instance before it permits sharing.
 
 ```sh
 flatpak install --user --no-deps --no-related --bundle .build/voice-speed.flatpak
@@ -36,15 +37,19 @@ flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 ## 2. One window, view only
 
 ```sh
-flatpak run --user --no-a11y-bus io.github.JojoRoro.VoiceSpeed
+tools/start.sh
 ```
 
-1. The workspace and input checks must be unavailable. Open the information page and compare permissions. Choose **Share one window**. Assign a free stop shortcut if KDE asks. KDE may retain a shortcut assignment, which you can remove in System Settings → Keyboard → Shortcuts.
+Your pointer turns blue while the app is open and returns to your theme when it closes.
+
+1. The workspace and input checks must be hidden. Open the information page and compare permissions. Choose **Share one window**. Assign a free stop shortcut if KDE asks. KDE may retain a shortcut assignment, which you can remove in System Settings → Keyboard → Shortcuts.
 2. Pick one harmless window in KDE's chooser. There must be no keyboard or pointer permission request. Check the picture updates when the window changes.
 3. End sharing from KDE's indicator, then repeat with the Stop button, assigned shortcut and app close. A fresh chooser must appear every time. The preview must clear on stop.
 4. Check a still picture, then close the source. Identical incoming frames are valid. If no buffer arrives for three seconds, the proof stops conservatively. A compositor that sends frames only on change can trigger this on a still picture. Report that case for further work.
 
-## 3. Workspace and emergency stop
+## 3. Workspace and emergency stop (lower priority)
+
+The owner asked for less focus on the workspace on 24 December 2026, so sections 3 and 4 can wait. The spec still requires their results before milestone 0 is complete, unless the owner changes it. The workspace pointer is blue so you can tell it from your own.
 
 ```sh
 tools/workspace.sh

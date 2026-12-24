@@ -1,0 +1,96 @@
+# Tests and builds the x86_64 Flatpak. A run on main also replaces the "preview" download.
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Flatpak and GNOME 50
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends flatpak
+          # Ubuntu 24.04 blocks Flatpak's build sandbox. This machine is discarded after the run.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive --no-related flathub org.gnome.Platform/x86_64/50
+
+      - run: tools/probe-runtime.sh
+      - run: tools/test.sh
+      - run: tools/build.sh
+
+      - name: Install the bundle and check its permissions
+        run: |
+          id=io.github.JojoRoro.VoiceSpeed
+          flatpak install --user --noninteractive --no-related --bundle .build/voice-speed.flatpak
+          flatpak info --user --show-metadata "$id" > .build/installed-metadata
+          python3 -B tools/check_permissions.py "$id.json" .build/installed-metadata
+          cat .build/installed-metadata
+
+      - name: Collect the download
+        run: |
+          mkdir dist
+          cp .build/voice-speed.flatpak dist/voice-speed-x86_64.flatpak
+          cp tools/start.sh dist/
+          cd dist
+          sha256sum voice-speed-x86_64.flatpak start.sh > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: voice-speed-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # download the build above
+      contents: write # replace the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Replace the preview download
+        run: |
+          if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$GITHUB_SHA" ]; then
+            echo "::notice::A newer commit is on main. Its own run will publish."
+            exit 0
+          fi
+          gh run download "$GITHUB_RUN_ID" --name voice-speed-x86_64 --dir dist
+          (cd dist && sha256sum --check SHA256SUMS)
+          cat > notes.md <<NOTES
+          Early test build for KDE Plasma on Wayland, x86_64 only. It can show a window you share. It has no AI yet.
+
+          Built from $GITHUB_SHA. Each push to main replaces these files.
+
+              flatpak install --user --bundle voice-speed-x86_64.flatpak
+              sh start.sh
+
+          While the app is open, start.sh turns your desktop's pointer blue. It restores your theme on close.
+          NOTES
+          if gh release view preview > /dev/null 2>&1; then
+            gh release upload preview dist/* --clobber
+            gh release edit preview --notes-file notes.md
+            gh api --silent --method PATCH "repos/$GH_REPO/git/refs/tags/preview" -f sha="$GITHUB_SHA" -F force=true
+          else
+            gh release create preview dist/* --prerelease --target "$GITHUB_SHA" --title "Preview build" --notes-file notes.md
+          fi

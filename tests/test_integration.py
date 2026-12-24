@@ -67,6 +67,14 @@ class IntegrationTests(unittest.TestCase):
             monitors.get_n_items.return_value = 2
             self.assertIsNone(main.workspace_size(display))
 
+    def test_workspace_controls_hidden_on_normal_desktop(self):
+        for size in (None, (1280, 800)):
+            with self.subTest(size=size):
+                window = Mock(size=size, checks=2, access=True)
+                main.Window.idle(window, "Idle")
+                window.workspace.set_visible.assert_called_once_with(bool(size))
+                window.verified.set_visible.assert_called_once_with(bool(size))
+
     def test_marker_at_fractional_scale(self):
         for scale in (1, 1.25, 1.5, 2):
             with self.subTest(scale=scale):
