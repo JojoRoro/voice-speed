@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from actions import FIELDS, INPUT, Rejected, describe, is_secret, keysym, character, must_ask, parse
+from actions import FIELDS, INPUT, Rejected, describe, is_secret, keysym, character, must_ask, parse, plain_answer
 
 
 def make(**fields):
@@ -29,6 +29,13 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parse(text).kind, "look")
         self.assertEqual(parse('I see it. {"action":"done","text":"{\\"a\\": 1} is open"}').text, '{"a": 1} is open')
+
+    def test_plain_answers(self):
+        answer = plain_answer(" The tab is **Inworld**, run `ls {x}`.\n")
+        self.assertEqual((answer.kind, answer.text), ("done", "The tab is Inworld, run ls {x}."))
+        self.assertEqual(len(plain_answer("a" * 5000).text), 2000)
+        for text in ("", " ** ", '{"action":"look"}', 'I look. {"action":', "a\u202eb"):
+            self.assertIsNone(plain_answer(text), text)
 
     def test_nothing_is_guessed(self):
         look, click = '{"action":"look"}', '{"action":"click","x":1,"y":1,"target":"OK","risk":"none"}'

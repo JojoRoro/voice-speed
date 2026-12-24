@@ -105,6 +105,14 @@ def one_object(text):
     return value
 
 
+def plain_answer(text):
+    """The answer in a reply of plain words, or None. Only for looking, where no action can be meant."""
+    words = text.replace("**", "").replace("`", "").strip()
+    if not words or OBJECT.search(text) or any(not (c.isprintable() or c in "\n\t") for c in words):
+        return None
+    return Action("done", {"text": words[:2000]}, "none")
+
+
 def parse(text):
     raw = one_object(text)
     kind = raw.pop("action", None)

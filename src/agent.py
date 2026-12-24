@@ -13,7 +13,7 @@ import re
 from math import dist
 from time import monotonic
 
-from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse
+from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse, plain_answer
 from hands import NEAR, RIGHT, TakenOver
 import prompts
 from vision import CELLS, Loops, cells, changed, replaced
@@ -52,7 +52,7 @@ class Agent:
         self.cost, self.cost_known = 0.0, True
         self.started, self.waited = clock(), 0.0
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
-        self.closer = None  # (jpeg, edges) for the next request
+        self.closer = None  # the point the model looks at more closely, until its next action
         self.warning = None  # from the judge, makes the next action need approval
         self.pausing = False
 
@@ -78,12 +78,14 @@ class Agent:
             try:
                 action = parse(reply)
             except Rejected as error:
-                self.ui.log("problem", f"The model's reply could not be used. {error} It said: “{_start(reply)}”")
-                self.notes.append(f"Your reply was rejected and nothing happened: {error} "
-                                  'Reply with one JSON object such as {"action":"look"} and no other text.')
-                await self._trouble(self.loops.reject())
-                continue
+                action = None if self.can_act else plain_answer(reply)
+                if not action:
+                    self.ui.log("problem", f"The model's reply could not be used. {error} It said: “{_start(reply)}”")
+                    self.notes.append(f"Your reply was rejected and nothing happened: {error} {prompts.REMINDER}")
+                    await self._trouble(self.loops.reject())
+                    continue
             if action.kind in INPUT:
+                self.closer = None
                 if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
                     return "Stopped at the limit."
                 await self._act(action)
@@ -152,10 +154,10 @@ class Agent:
         content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
                    _image(self.seen.jpeg())]
         if self.closer:
-            jpeg, (left, top, right, bottom) = self.closer
+            jpeg, (left, top, right, bottom) = self.seen.closer(*self.closer)
             content += [_text(f"Closer view of the area from x {left} to {right} and y {top} to {bottom}. "
                               "Your coordinates still refer to the full picture."), _image(jpeg)]
-            self.closer = None
+        content.append(_text(prompts.REMINDER))
         system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY)
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
 
@@ -175,8 +177,11 @@ class Agent:
         return bool(self.settings.roles[role])
 
     async def _judge(self, extra=""):
-        """Returns (verdict, reason), or None when there is no usable judge."""
-        if not self._has("judge") or self._reached(self.steps - 1):
+        """Returns (verdict, reason), or None when there is no usable judge.
+
+        Looking needs none: nothing can go wrong, and the user reads the answer anyway.
+        """
+        if not self.can_act or not self._has("judge") or self._reached(self.steps - 1):
             return None
         try:
             raw = one_object(await self._ask("judge", lambda: self._side_messages(prompts.JUDGE, extra)))
@@ -204,9 +209,11 @@ class Agent:
             self.notes.append(f"You told the user: {action.text}")
         else:
             self.ui.log("action", text)
+            spot = (action.x, action.y) if action.kind == "zoom" else None
+            if spot and self.closer and dist(spot, self.closer) < 60:
+                text += ". You already had this closer view, so use what it shows"
             self.notes.append(text)
-            if action.kind == "zoom":
-                self.closer = (await self._picture()).closer(action.x, action.y)
+            self.closer = spot
             await self.sleep(action.seconds if action.kind == "wait" else .3)
 
     async def _really_done(self, action):

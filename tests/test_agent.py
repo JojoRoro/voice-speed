@@ -166,7 +166,7 @@ class ActingTests(unittest.TestCase):
         self.assertEqual(world.events, [])
         self.assertIn("could not be used", world.logged("problem")[0])
         self.assertIn("It said: “I will click now.”", world.logged("problem")[0])
-        self.assertIn('Reply with one JSON object such as {"action":"look"}', world.stories[1][1])
+        self.assertIn("rejected and nothing happened: The reply has no JSON object. Reply with one JSON object", world.stories[1][1])
         self.assertTrue(any("loop" in t for t in world.logged("problem")))
 
     def test_look_only(self):
@@ -174,6 +174,20 @@ class ActingTests(unittest.TestCase):
             self.assertEqual(world.run(), "Finished")
             self.assertEqual((world.events, world.pointer), ([], (500, 500)))
             self.assertIn("You can only look", world.stories[0][2])
+
+    def test_a_question_needs_one_request(self):
+        """Nothing can go wrong while looking, so a plain answer counts and no judge delays it."""
+        for reply, answer in (("Firefox shows **GitHub**.\n\nIt is a release page.", "Firefox shows GitHub.\n\nIt is a release page."),
+                              (json.dumps({"action": "done", "text": "GitHub"}), "GitHub")):
+            world = World(reply, judge=['{"verdict":"not done","reason":"never opened"}'] * 3, look=True)
+            self.assertEqual(world.run(), answer)
+            self.assertEqual((world.logged("done"), world.logged("problem"), world.logged("check")), ([answer], [], []))
+            self.assertEqual([role for role, *_ in world.stories], ["actor"])
+
+    def test_a_damaged_action_is_not_an_answer(self):
+        world = World('I zoom. {"action":"zoom","x":1', DONE, look=True)
+        self.assertEqual(world.run(), "Finished")
+        self.assertIn("damaged", world.logged("problem")[0])
 
     def test_switching_to_look_only_during_a_task(self):
         world = World(click(), click(), DONE)
@@ -443,10 +457,13 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(Problem):
             world.run()
 
-    def test_zoom_is_sent_once(self):
-        world = World({"action": "zoom", "x": 1, "y": 1}, {"action": "look"}, DONE)
+    def test_zoom_lasts_until_the_next_action(self):
+        zoom = {"action": "zoom", "x": 100, "y": 100}
+        world = World(zoom, "Hm.", {"action": "say", "text": "I see"}, {**zoom, "x": 120}, {"action": "look"}, zoom, click(), DONE)
         world.run()
-        self.assertEqual([pictures for *_, pictures in world.stories], [1, 2, 1])
+        self.assertEqual([pictures for *_, pictures in world.stories], [1, 2, 2, 2, 2, 1, 2, 1])
+        self.assertNotIn("already had this closer view", world.stories[3][1])
+        self.assertIn("already had this closer view", world.stories[4][1])
 
 
 class LimitTests(unittest.TestCase):
