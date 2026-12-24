@@ -66,8 +66,9 @@ class FakeClient:
         self.list_calls = []
         self.test_calls = []
 
-    async def list_models(self, provider, key=None):
+    async def list_models(self, provider, key=None, speech=False):
         self.list_calls.append((provider.id, key))
+        self.speech = speech
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.fail_list:
@@ -440,6 +441,20 @@ class SettingsDialogWidgetTests(unittest.TestCase):
         row._scale.set_value(1)
         page._add_btn.emit("clicked")
         self.assertEqual(self.store.settings.roles["actor"], [Choice("p1", "optional", "low")])
+
+    def test_speech_models(self):
+        self.store.settings.providers = [Provider("Server", "https://openrouter.ai/api/v1", "p1")]
+        self.client.models = [FakeModelInfo("org/listener", "Listener", False)]
+        dialog = settings_ui.SettingsDialog(self.store, self.client, lambda: None)
+        self.addCleanup(dialog._on_closed)
+        for role in ("actor", "speech"):
+            page = dialog._open_add_model(role)
+            self._pump()
+            self.assertEqual(self.client.speech, role == "speech")
+        self.assertIsNone(page._reasoning_row.get_parent())
+        page._model_entry.set_text("org/listener")
+        page._add_btn.emit("clicked")
+        self.assertEqual(self.store.settings.roles["speech"], [Choice("p1", "org/listener", "default")])
 
     def test_other_servers_decide_unless_told(self):
         page, row = self._reasoning_page({"local": reasoning.unknown(False)}, "http://localhost:1234/v1")

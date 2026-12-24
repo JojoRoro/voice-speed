@@ -1100,7 +1100,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         status_box.append(status_label)
         outer.append(status_box)
 
-        # Virtualized Gtk.ListView for 490+ models
+        # Virtualized Gtk.ListView for hundreds of models
         list_store = Gio.ListStore.new(_ModelItem)
         state = {
             "query": "",
@@ -1243,7 +1243,7 @@ class SettingsDialog(Adw.PreferencesDialog):
                     key = await self.store.key(provider)
                     if not scope.alive or seq != state["load_seq"]:
                         return
-                    items = await self.client.list_models(provider, key=key)
+                    items = await self.client.list_models(provider, key=key, speech=not visual)
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:

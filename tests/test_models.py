@@ -37,11 +37,13 @@ class Server:
         self.server.add_handler(None, self.handle)
         self.url = self.server.get_uris()[0].to_string() + "v1"
         self.calls = []
+        self.queries = []
         self.responses = []
         self.paused = []
         self.sent = asyncio.Event()
 
     def handle(self, server, msg, path, query):
+        self.queries.append(query)
         headers = msg.get_request_headers()
         fields = ("Authorization", "User-Agent", "Cookie", "Referer", "Content-Type")
         self.calls.append((path, {f: headers.get_one(f) for f in fields}, msg.get_request_body().data))
@@ -179,6 +181,22 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(self.ask().text, "hello")
         self.assertEqual({body["model"]: body.get("reasoning") for body in self.sent()}, expected)
         self.assertEqual([path for path, *_ in self.one.calls].count("/v1/models"), 1)
+
+    def test_router_lists_what_each_job_can_use(self):
+        chat, speech = "/api/v1/chat/completions", "/api/v1/audio/transcriptions"
+        entries = {"data": [{"id": "talker", "endpoints": [chat, "/api/v1/messages"]}, {"id": "listener", "endpoints": [speech]},
+                            {"id": "late:batch", "endpoints": ["/api/v1/batches"]}, {"id": "vague"}]}
+        self.one.responses.extend([entries, entries, entries, OK])
+
+        def names(**kind):
+            return [info.id for info in self.run_async(self.client.list_models(self.a, **kind))]
+
+        with self.router():
+            self.assertEqual(names(speech=True), ["listener", "vague"])
+            self.assertEqual(names(), ["talker", "vague"])
+            self.assertEqual(list(self.client.described[self.a.url]), ["talker", "vague"])
+        self.assertEqual(names(speech=True), ["late:batch", "listener", "talker", "vague"])  # any other server
+        self.assertEqual([dict(query or {}) for query in self.one.queries], [{"output_modalities": "transcription"}, {}, {}])
 
     def test_without_the_model_list(self):
         self.one.responses.extend([(404, {}), OK])

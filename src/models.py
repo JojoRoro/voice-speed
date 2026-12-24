@@ -67,6 +67,12 @@ def _destination(provider):
         raise ModelError(str(error)) from None
 
 
+def _live(entry, path):
+    """False for models that only take batches, which are answered hours later."""
+    paths = entry.get("endpoints")
+    return not isinstance(paths, list) or any(isinstance(p, str) and p.endswith(path) for p in paths)
+
+
 def _invalid():
     return ModelError("The server sent a reply I could not read.")
 
@@ -316,8 +322,10 @@ class Client:
                 raise _invalid() from None
             raise ModelError("Could not connect to the server or the connection was lost.", retry=True) from None
 
-    async def list_models(self, provider, key=None):
-        async with self._request(replace(provider), "/models", key=key) as (stream, secret, *_):
+    async def list_models(self, provider, key=None, speech=False):
+        # OpenRouter lists speech models only when asked for them.
+        path = "/models?output_modalities=transcription" if speech and provider.openrouter else "/models"
+        async with self._request(replace(provider), path, key=key) as (stream, secret, *_):
             data = await _body(stream, MODELS)
         if "error" in data:
             raise _server_error(data, secret)
@@ -326,12 +334,15 @@ class Client:
         result = []
         for entry in data["data"]:
             model = _string(_object(entry).get("id"))
+            if provider.openrouter and not _live(entry, "/audio/transcriptions" if speech else "/chat/completions"):
+                continue
             name = _string(entry.get("name") or model)
             modes = _object(entry.get("architecture") or {}).get("input_modalities")
             images = "image" in modes if isinstance(modes, list) else None
             levels = reasoning.offered(entry) if provider.openrouter else reasoning.unknown(False)
             result.append(ModelInfo(model, name, images, levels))
-        self.described[provider.url] = {info.id: info for info in result}
+        if not speech:
+            self.described[provider.url] = {info.id: info for info in result}
         return sorted(result, key=lambda item: item.name.casefold())
 
     async def _level(self, provider, choice):
