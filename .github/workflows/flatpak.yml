@@ -25,7 +25,8 @@ jobs:
       - name: Install Flatpak and GNOME 50
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends flatpak
+          # librsvg2-common lets Flatpak check the SVG icon.
+          sudo apt-get install --yes --no-install-recommends flatpak librsvg2-common
           # Ubuntu 24.04 blocks Flatpak's build sandbox. This machine is discarded after the run.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
