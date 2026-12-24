@@ -2,11 +2,13 @@
 
 # voice-speed
 
-An experimental desktop agent for KDE Plasma on Wayland. **This early build can show one window you share. It has no AI, model settings or voice yet, and it cannot click or type on your normal desktop.** The project name and application ID are provisional.
+An experimental agent for KDE Plasma on Wayland. You type or say what you want, an AI model you choose looks at the screen you share, and the app moves the pointer, clicks and types while you watch.
+
+The model cannot do anything else. The app runs in a Flatpak sandbox without access to your files, and your desktop asks you every time before it shares a screen. The project name and application ID are provisional.
 
 ## Install
 
-For x86_64 only. Download `voice-speed-x86_64.flatpak` and `start.sh` from the [preview release](https://github.com/JojoRoro/voice-speed/releases/tag/preview), then run these in your download folder:
+You need KDE Plasma on Wayland, Linux 6.12 or newer and an x86_64 computer. Download `voice-speed-x86_64.flatpak` and `start.sh` from the [preview release](https://github.com/JojoRoro/voice-speed/releases/tag/preview), then run these in your download folder:
 
 ```sh
 flatpak install --user --bundle voice-speed-x86_64.flatpak
@@ -15,7 +17,7 @@ sh start.sh
 
 Flatpak offers to download the GNOME 50 runtime if you do not have it. Installing the file again after a new build updates the app.
 
-[start.sh](tools/start.sh) opens the app without accessibility access, which the app requires before it allows sharing. It also turns the pointer blue until the app closes, or until the first copy closes if you open several. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If the pointer ever stays blue, run `start.sh` again and close the app, or run `plasma-apply-cursortheme breeze_cursors`.
+Always open the app with [start.sh](tools/start.sh). It leaves out the accessibility access that Flatpak normally adds, and the app refuses to share anything with it. The script also turns the pointer blue until the app closes. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If it ever stays blue, run `start.sh` again and close the app, or run `plasma-apply-cursortheme breeze_cursors`.
 
 To remove the app and its data:
 
@@ -23,38 +25,63 @@ To remove the app and its data:
 flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 ```
 
-## How it is built
+## First steps
 
-[GitHub Actions](.github/workflows/flatpak.yml) tests and builds every push to `main`, checks the installed permissions and replaces the preview release. The only permission is `--socket=wayland`. There is no network, microphone or host file access.
+1. **Add a model.** Open Settings and add a provider: OpenRouter, LM Studio or any server with an OpenAI-compatible address. Then pick a main model that understands pictures and press **Test**.
+2. **Look only.** Choose **One window, look only**, ask something about a window and press Start. Your desktop asks for the shortcuts and which window to share.
+3. **Let it act.** Turn on **Whole-screen control** in Settings under Control, and set the approval mode to **Ask before every action** for your first session. Close private windows, then choose **Whole screen, can act**.
 
-To do the same locally, with Flatpak and the GNOME 50 runtime installed:
+A judge model that checks progress, a planner for when the main model is stuck, backups for each and a speech model for the microphone button are optional.
 
-```sh
-tools/probe-runtime.sh
-tools/test.sh
-tools/build.sh
-```
+To keep the window visible, open its menu with Alt+F3 and choose **More Actions → Keep Above Others**.
 
-The tests use fake desktop and input backends and synthetic pictures. They do not exercise the live compositor.
+## Staying in control
 
-## Owner-run checks
-
-Follow [the milestone 0 checklist](MILESTONE-0.md). Installation, the sandbox and view-only sharing come first. The nested workspace is a lower priority for now. If you try it, test Stop **before** granting input. Do not grant extra permissions if something fails. A stop shortcut on the private desktop may be unavailable when the host has focus. A failure in either focus state blocks input testing.
-
-To keep the window visible on KDE, open the window menu with Alt+F3 and choose **More Actions → Keep Above Others**. The information button shows the running Flatpak's permissions and explains the external check.
+- **Stop** with the button, Meta+Shift+Backspace (you can change the key when your desktop asks), your desktop's sharing indicator, or by closing the app. Stopping ends sharing, input and the microphone.
+- **Take over** by moving the mouse. The agent pauses until you press Continue.
+- **Approve.** Risky actions wait for you, with a picture of the target. These include Enter, shortcuts, commands, and anything that may send, buy or delete something. No answer within 90 seconds means no. Your voice never counts as approval.
+- **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50. You can change these.
+- **Log.** Every step is listed in the window. It stays in memory unless you save it.
 
 ## Limits
 
-- Apps opened in a nested desktop run as your user and may access your files. A separate desktop only aims to separate what the agent can see and touch.
-- A future model could use a visible terminal, browser or settings window. Approval rules can reduce that risk but cannot eliminate it.
-- Pixels alone cannot reliably identify focus or predict a button's effect. Text in a shared window could manipulate a model.
-- This proof keeps pictures in memory locally. A future provider would receive screenshots, including private content on the shared surface. Close sensitive windows before testing.
+- The check for risky actions reads what the model says about its own action and looks for telling words and keys. It can miss something. **Ask before every action** does not depend on it.
+- The app sees pixels. It cannot always know which window has the keyboard or what a button will do. Text on the screen can trick a model.
+- A model could use a terminal, browser or settings window that is visible on the shared screen.
+- Your provider receives pictures of everything you share and what you ask. The app names each provider before anything is sent to it for the first time.
+- With one window shared, the agent can only look, because keys and clicks could land in other windows.
+- One screen at a time. The microphone listens only while you hold the shortcut or the button is on.
+
+## Permissions
+
+| Permission | Why |
+| --- | --- |
+| Network | Reaches the providers you set up |
+| Wayland | Shows the window |
+| PulseAudio | Records the microphone while you talk. Flatpak has no narrower permission for this |
+
+Pictures, mouse and keyboard come only through your desktop's sharing dialog. There is no access to files, other apps, devices or the accessibility bus. Network access would also open a way to X11 programs, so the app gives that up when it starts. If any of this looks different, it refuses to share. Compare for yourself with `flatpak info --show-permissions io.github.JojoRoro.VoiceSpeed`.
+
+Keys for providers are kept in KDE Wallet, never in the settings file. If the wallet is off, they are forgotten when the app closes.
+
+## Build and test
+
+[GitHub Actions](.github/workflows/flatpak.yml) tests and builds every push to `main`, checks the permissions and replaces the preview release. To do the same yourself, with Flatpak and the GNOME 50 runtime installed:
+
+```sh
+tools/test.sh         # rules, requests, input and portal logic with stand-ins
+tools/test-window.sh  # the real windows, on a private invisible desktop
+tools/build.sh
+```
+
+[tools/hidden-desktop.sh](tools/hidden-desktop.sh) starts that private desktop. [tools/e2e](tools/e2e) plays whole tasks in it with the built app, a scripted model and a practice window. Nothing touches your own desktop. [tools/check-sandbox.py](tools/check-sandbox.py) checks from inside the installed app that the sandbox holds.
+
+No test uses a real provider or a real microphone.
 
 ## Review the code
 
-- [Portal sessions and stop handling](src/portal.py), [access report](src/access.py) and [PipeWire preview](src/preview.py)
-- [Application and the only input calls](src/main.py), [test pad](src/pad.py) and [fixed sequence](src/proof.py)
-- [Start script and blue pointer](tools/start.sh)
-- [Workspace launcher](tools/workspace.sh) and [inner session](tools/inside-workspace.sh)
-
-The next milestone requires owner acceptance of the live proof.
+- Input: [hands.py](src/hands.py) sends it, [actions.py](src/actions.py) reads the model's replies and decides what needs approval, and [agent.py](src/agent.py) runs each step
+- Pictures: [eyes.py](src/eyes.py) and [vision.py](src/vision.py)
+- Network and keys: [models.py](src/models.py), [address.py](src/address.py) and [store.py](src/store.py)
+- Desktop permissions: [portal.py](src/portal.py) and [access.py](src/access.py)
+- Interface: [main.py](src/main.py), [settings_ui.py](src/settings_ui.py) and [voice.py](src/voice.py)

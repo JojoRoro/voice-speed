@@ -228,6 +228,44 @@ class ModelTests(unittest.TestCase):
             self.store.settings.remote_backup["actor"] = True
             self.assertTrue(self.ask().backup)
 
+    def test_nothing_is_sent_without_consent(self):
+        asked, answers = [], {"First": False, "Second": True}
+
+        async def consent(role, provider):
+            asked.append((role, provider.name))
+            return answers[provider.name]
+
+        self.client.consent = consent
+        self.two.responses.append(OK)
+        self.assertTrue(self.ask().backup)
+        self.assertEqual((asked, self.one.calls), ([("actor", "First"), ("actor", "Second")], []))
+        answers["Second"] = False
+        with self.assertRaisesRegex(ModelError, "did not allow sending to Second"):
+            self.ask()
+        self.assertEqual(len(self.two.calls), 1)
+
+    def test_settings_change_during_the_question(self):
+        """A yes for one address must not send anything to another one."""
+        async def consent(role, provider):
+            self.a.url = self.two.url
+            return True
+
+        self.client.consent = consent
+        self.store.settings.roles["actor"] = [self.preferred]
+        with self.assertRaises(ModelError):
+            self.ask()
+        self.assertEqual((self.one.calls, self.two.calls), ([], []))
+
+    def test_backup_changes_while_the_first_model_answers(self):
+        def build():
+            self.store.settings.roles["actor"] = [self.preferred]
+            return []
+
+        self.one.responses.append((500, {}))
+        with self.assertRaises(ModelError):
+            self.ask(build)
+        self.assertEqual(self.two.calls, [])
+
     def test_connection_refused(self):
         self.one.server.disconnect()
         self.two.responses.append(OK)

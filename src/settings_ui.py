@@ -850,6 +850,7 @@ class SettingsDialog(Adw.PreferencesDialog):
 
             state["saving"] = True
             save_btn.set_sensitive(False)
+            save_btn.set_label("Saving…")  # KDE Wallet may ask for its password first
 
             async def do_save():
                 try:

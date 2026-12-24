@@ -21,6 +21,7 @@ if [ -n "${PLASMA:-}" ]; then
     plasmashell > "$HIDDEN/plasma.log" 2>&1 &
     sleep 2
 fi
+test -d .build/probe || flatpak build-init .build/probe "$id" org.gnome.Platform org.gnome.Platform 50
 python3 -B tools/e2e/server.py "$HIDDEN/port" "$2" "$HIDDEN/server.log" 2> "$HIDDEN/server.err" &
 server=$!
 flatpak build --runtime --socket=wayland --die-with-parent --bind-mount=/app/e2e="$PWD/tools/e2e" \

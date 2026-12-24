@@ -78,7 +78,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name voice-speed-x86_64 --dir dist
           (cd dist && sha256sum --check SHA256SUMS)
           cat > notes.md <<NOTES
-          Early test build for KDE Plasma on Wayland, x86_64 only. It can show a window you share. It has no AI yet.
+          Early test build for KDE Plasma on Wayland, x86_64 only. You need an AI model from a provider such as OpenRouter, or a local one. Start with [First steps](https://github.com/JojoRoro/voice-speed#first-steps).
 
           Built from $GITHUB_SHA. Each push to main replaces these files.
 

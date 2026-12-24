@@ -7,6 +7,7 @@ X11_OUT = shut_out_x11()  # first, before anything starts a thread
 
 import asyncio
 from dataclasses import dataclass
+import math
 import os
 import secrets
 import sys
@@ -59,8 +60,8 @@ class Approval:
     window: Gtk.Window
     answer: asyncio.Future
     code: str
-    opens: float
-    ends: float
+    opens: float = math.inf
+    ends: float = math.inf
 
 
 class Window(Adw.ApplicationWindow):
@@ -460,11 +461,11 @@ class Window(Adw.ApplicationWindow):
 
         `spot` is a picture of the place in question.
         """
-        answer = asyncio.get_running_loop().create_future()
+        answer, drawn = (asyncio.get_running_loop().create_future() for _ in range(2))
         window = Adw.Window(title="Allow this action?", default_width=420, resizable=False,
                             application=self.get_application())
         code = secrets.token_hex(16)
-        self.approval = Approval(window, answer, code, monotonic() + 1, monotonic() + PATIENCE)
+        approval = self.approval = Approval(window, answer, code)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20,
                       margin_top=4, margin_bottom=20)
         words = Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, css_classes=["title-4"])
@@ -496,12 +497,16 @@ class Window(Adw.ApplicationWindow):
         window.add_controller(keys)
         window.set_focus(no)
         window.present()
+        window.get_frame_clock().connect("after-paint", lambda *_: drawn.done() or drawn.set_result(None))
         self.notify_user("Allow this action?", f"{text}\n{why[0].upper()}{why[1:]}.", code)
         shortcut = f" {self.keys['allow']} also allows it." if "allow" in self.keys else ""
         try:
-            while (left := self.approval.ends - monotonic()) > 0:
+            # Time counts from when the user can see it. The first popup can take a second to draw.
+            await asyncio.wait({answer, drawn}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            approval.opens, approval.ends = monotonic() + 1, monotonic() + PATIENCE
+            while (left := approval.ends - monotonic()) > 0:
                 hint.set_label(f"No answer in {left:.0f} seconds means no.{shortcut}")
-                yes.set_sensitive(monotonic() >= self.approval.opens)
+                yes.set_sensitive(monotonic() >= approval.opens)
                 done, _ = await asyncio.wait({answer}, timeout=min(1, left))
                 if done:
                     return answer.result()
