@@ -291,6 +291,7 @@ class Agent:
         with self.hands.action(lambda: self.settings.mode == mode):
             before, obstacle = await self._input(a)
         if obstacle:
+            await self.sleep(1)  # let the screen settle, or show that it keeps moving
             return obstacle, False
         if a.kind == "move":
             return "The pointer is there.", True
@@ -339,7 +340,6 @@ class Agent:
         if a.kind == "move":
             return before, None
         if not points and (self._share(self.seen, self.replied) > FEW or self._share(self.replied, before) > SOME):
-            await self.sleep(1)  # let it settle, or show that it keeps moving
             return None, "Not done: the screen changed since the last picture. Check which window is active."
         if self._reached(self.steps - 1):
             return None, "Not done: a limit was reached first."

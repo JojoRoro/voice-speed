@@ -304,6 +304,18 @@ class ActingTests(unittest.TestCase):
         world.run()
         self.assertEqual((world.events, world.logged("paused")), ([], ["You moved the mouse."]))
 
+    def test_the_mouse_is_free_after_a_refusal(self):
+        world = World(self.KEY, self.KEY, DONE)
+
+        def look_elsewhere(seconds):
+            if seconds == .35 and not world.logged("result"):
+                world.latest = Picture(0, window=255)
+            if seconds == 1:
+                world.hands.seen((700, 700))  # the user reaches for the mouse while nothing happens
+        world.on_sleep = look_elsewhere
+        world.run()
+        self.assertEqual((len(world.events), world.logged("paused")), (2, []))
+
     def test_step_by_step_is_turned_on_during_an_action(self):
         world = World(click(), DONE)
         world.on_event = lambda _kind: setattr(world.settings, "mode", "step")
