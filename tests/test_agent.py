@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import types
 import unittest
 from unittest.mock import patch
@@ -609,6 +610,64 @@ class CorrectionTests(unittest.TestCase):
             world.on_sleep = talk
             world.run()
             self.assertEqual(len(world.stories), replies)
+
+
+class TimeTests(unittest.TestCase):
+    def test_every_step_is_timed(self):
+        world = World(click(), DONE)
+        ask = world.ask
+
+        async def slow(role, build):
+            reply = await ask(role, build)
+            world.now += 2.5  # the model thinks
+            return reply
+        world.agent.client = types.SimpleNamespace(ask=slow)
+        world.run()
+        first, starts, took, second = world.logged("timing")
+        self.assertEqual((first, starts), ("Step 1 begins.", "The action starts."))
+        pattern = r"It took ([\d.]+) s: ([\d.]+) s before the input, 0\.12 s input, ([\d.]+) s watching the screen\."
+        total, before, after = (float(n) for n in re.fullmatch(pattern, took).groups())
+        self.assertAlmostEqual(total, before + .12 + after, delta=.02)
+        whole = float(re.fullmatch(r"Step 2 begins\. The one before took ([\d.]+) s\.", second)[1])
+        self.assertTrue(total + 2.5 <= whole < total + 3.5)
+        kinds = [kind for kind, text in world.lines]
+        self.assertEqual(kinds[:5], ["timing", "action", "timing", "result", "timing"])
+
+        summary = world.agent.watch.summary()
+        self.assertRegex(summary, r": 5\.00 s waiting for models, [\d.]+ s acting, 0\.30 s taking pictures\b")
+        whole, *parts = (float(n) for n in re.findall(r"([\d.]+) s\b", summary))
+        self.assertAlmostEqual(whole, sum(parts), delta=.03)
+        self.assertAlmostEqual(whole, world.now, delta=.01)
+
+    def test_interruptions_and_waiting(self):
+        world = World(click(), DONE)
+        ask = world.ask
+
+        async def slow(role, build):
+            reply = await ask(role, build)
+            if len(world.stories) == 1:
+                world.now += 1.5
+                world.agent.tell("Wait, the other one")
+                await asyncio.sleep(1)
+            return reply
+        world.agent.client = types.SimpleNamespace(ask=slow)
+
+        def talking():
+            if len(world.stories) == 2:
+                world.now += .4
+        world.on_quiet = talking
+        world.run()
+        lines = world.logged("timing")
+        self.assertIn("The request was dropped after 1.50 s, because you said something new.", lines)
+        self.assertIn("Waited 0.40 s until you were done.", lines)
+        self.assertIn("s waiting for you", world.agent.watch.summary())
+
+    def test_an_interrupted_action_is_timed(self):
+        world = World(click(), DONE)
+        world.on_sleep = lambda seconds: seconds == .35 and world.waits == 1 and world.hands.interrupt("You moved the mouse.")
+        world.run()
+        self.assertRegex(" ".join(world.logged("timing")), r"The action was interrupted\. You moved the mouse\. "
+                         r"It took [\d.]+ s: [\d.]+ s before the input, 0\.00 s input\. ")
 
 
 class LimitTests(unittest.TestCase):

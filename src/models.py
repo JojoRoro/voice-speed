@@ -178,7 +178,7 @@ async def _events(stream, plain):
         yield body, len(body), False
 
 
-async def _read_chat(stream, key, first, elapsed, plain):
+async def _read_chat(stream, key, first, trip, plain):
     parts = []
     size = wire = 0
     reasoned = finished = False
@@ -200,6 +200,9 @@ async def _read_chat(stream, key, first, elapsed, plain):
         tokens = details.get("reasoning_tokens")
         if type(tokens) is int and tokens > 0:
             reasoned = True
+        written = usage.get("completion_tokens")
+        if type(written) is int and written > 0:
+            trip.extra = f" It wrote {written} tokens" + (f", {tokens} of them to think." if reasoned and tokens else ".")
         price = usage.get("cost")
         if type(price) in (float, int) and 0 <= price < math.inf:
             cost = float(price)
@@ -230,7 +233,7 @@ async def _read_chat(stream, key, first, elapsed, plain):
                 _limit(size, TEXT)
                 parts.append(content)
             if delay is None and (content or thinking):
-                delay = elapsed()
+                delay = trip.mark("first word")
                 first.reschedule(None)
         _limit(wire - size, OVERHEAD)
         if not streaming:
@@ -246,11 +249,38 @@ async def _read_chat(stream, key, first, elapsed, plain):
     return text, cost, delay, reasoned, streaming
 
 
+class Trip:
+    """When one request was sent and what came back when. The log shows it."""
+
+    def __init__(self, clock=time.monotonic, report=lambda text: None):
+        self.clock, self.report = clock, report
+        self.start, self.marks, self.extra = None, {}, ""
+
+    def sent(self, text):
+        self.start, self.marks, self.extra = self.clock(), {}, ""
+        self.report(text)
+
+    def mark(self, name):
+        self.marks[name] = self.clock() - self.start
+        return self.marks[name]
+
+    def ended(self, how="answered", why=""):
+        if self.start is None:
+            self.report(f"nothing was sent. {why}")
+            return
+        marks = ", ".join(f"{name} {seconds:.2f} s" for name, seconds in self.marks.items())
+        self.report(f"{how} after {self.clock() - self.start:.2f} s{f' ({marks})' if marks else ''}."
+                    f"{f' {why}' if why else self.extra}")
+        self.start = None
+
+
 class Client:
-    def __init__(self, store, on_active=lambda role, provider, model: None, clock=time.monotonic, consent=None):
+    def __init__(self, store, on_active=lambda role, provider, model: None, clock=time.monotonic, consent=None,
+                 report=lambda role, text: None):
         self.store = store
         self.on_active = on_active
         self.consent = consent  # async (role, provider) -> bool, asked before anything is sent for a task
+        self.report = report  # told when requests are sent and answered, for the log
         self.clock = clock
         self.session = Soup.Session(user_agent="voice-speed")
         self.cooldown = {}
@@ -260,7 +290,8 @@ class Client:
         self.session.abort()
 
     @asynccontextmanager
-    async def _request(self, provider, path, body=None, key=None, still=lambda: True):
+    async def _request(self, provider, path, body=None, key=None, still=lambda: True, trip=None):
+        trip = trip or Trip(self.clock)
         target = _destination(provider)
         url = target.url + path
         try:
@@ -271,8 +302,14 @@ class Client:
         except (TypeError, ValueError):
             # Soup is stricter about URL escapes than urllib.
             raise ModelError("The server address is not valid.") from None
+        what = f"asked {provider.name} for its models."
         if isinstance(body, dict):
-            msg.set_request_body_from_bytes("application/json", GLib.Bytes.new(json.dumps(body).encode()))
+            data = json.dumps(body).encode()
+            msg.set_request_body_from_bytes("application/json", GLib.Bytes.new(data))
+            what = f"sent {len(data) / 1000:.0f} kB to {provider.name}, {body['model']}."
+        elif body:
+            size = sum(body.get_part(n)[-1].get_size() for n in range(body.get_length()))
+            what = f"sent {size / 1000:.0f} kB to {provider.name}."
         # Check that Soup interpreted the key's destination the same way as the store.
         uri = msg.get_uri()
         host = uri.get_host().lower()
@@ -292,9 +329,12 @@ class Client:
         try:
             async with asyncio.timeout(OVERALL):
                 async with asyncio.timeout(LIST_HEADERS if body is None else FIRST_TOKEN) as first:
-                    start = self.clock()
+                    trip.sent(what)
+                    if body is not None:
+                        msg.connect("wrote-body", lambda *_: trip.mark("uploaded"))
                     stream = await self.session.send_async(msg, 0)
                     try:
+                        trip.mark("server replied")
                         status = msg.get_status()
                         if 300 <= status < 400:
                             raise ModelError("The server tried to redirect this request. Check its address.", status=status)
@@ -308,7 +348,8 @@ class Client:
                         if body is None:
                             first.reschedule(None)
                         mime = msg.get_response_headers().get_one("Content-Type") or ""
-                        yield stream, key, first, lambda: self.clock() - start, mime.startswith("application/json")
+                        yield stream, key, first, trip, mime.startswith("application/json")
+                        trip.ended()
                     finally:
                         stream.close(None)
         except TimeoutError:
@@ -322,10 +363,10 @@ class Client:
                 raise _invalid() from None
             raise ModelError("Could not connect to the server or the connection was lost.", retry=True) from None
 
-    async def list_models(self, provider, key=None, speech=False):
+    async def list_models(self, provider, key=None, speech=False, trip=None):
         # OpenRouter lists speech models only when asked for them.
         path = "/models?output_modalities=transcription" if speech and provider.openrouter else "/models"
-        async with self._request(replace(provider), path, key=key) as (stream, secret, *_):
+        async with self._request(replace(provider), path, key=key, trip=trip) as (stream, secret, *_):
             data = await _body(stream, MODELS)
         if "error" in data:
             raise _server_error(data, secret)
@@ -345,23 +386,23 @@ class Client:
             self.described[provider.url] = {info.id: info for info in result}
         return sorted(result, key=lambda item: item.name.casefold())
 
-    async def _level(self, provider, choice):
+    async def _level(self, provider, choice, trip=None):
         """The reasoning level to ask for. Some models refuse to work with reasoning off."""
         if choice.reasoning != "lowest" or not provider.openrouter:
             return choice.reasoning
         try:
             if provider.url not in self.described:
-                await self.list_models(provider)
+                await self.list_models(provider, trip=trip)
         except ModelError:
             return "default"  # always accepted
         info = reasoning.find(self.described[provider.url], choice.model)
         return info.levels[0] if info and info.levels else "default"
 
-    async def _chat(self, provider, choice, level, messages, backup=False, accepted=None, still=lambda: True):
+    async def _chat(self, provider, choice, level, messages, backup=False, accepted=None, still=lambda: True, trip=None):
         body = dict(model=choice.model, messages=messages, stream=True, **reasoning.request(level, provider.openrouter))
         if provider.openrouter:
             body["usage"] = {"include": True}
-        async with self._request(provider, "/chat/completions", body, still=still) as response:
+        async with self._request(provider, "/chat/completions", body, still=still, trip=trip) as response:
             if accepted:
                 accepted()
             text, cost, delay, reasoned, streaming = await _read_chat(*response)
@@ -369,12 +410,12 @@ class Client:
             cost = 0.0
         return Reply(text, choice.model, provider, choice, cost, delay, reasoned, backup), streaming
 
-    async def _speech(self, provider, choice, wav, accepted=None, still=lambda: True):
+    async def _speech(self, provider, choice, wav, accepted=None, still=lambda: True, trip=None):
         body = Soup.Multipart.new("multipart/form-data")
         body.append_form_string("model", choice.model)
         body.append_form_string("response_format", "json")
         body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
-        async with self._request(provider, "/audio/transcriptions", body, still=still) as (stream, key, *_):
+        async with self._request(provider, "/audio/transcriptions", body, still=still, trip=trip) as (stream, key, *_):
             if accepted:
                 accepted()
             data = await _body(stream, LINE)
@@ -385,17 +426,18 @@ class Client:
         return text.strip()
 
     async def ask(self, role, build):
-        async def attempt(provider, choice, backup, still):
-            level = await self._level(provider, choice)
+        async def attempt(provider, choice, backup, still, trip):
+            level = await self._level(provider, choice, trip)
             messages = build()
             if inspect.isawaitable(messages):
                 messages = await messages
-            reply, _ = await self._chat(provider, choice, level, messages, backup, still=still)
+            reply, _ = await self._chat(provider, choice, level, messages, backup, still=still, trip=trip)
             return reply
         return await self._try_choices(role, attempt)
 
     async def transcribe(self, wav):
-        return await self._try_choices("speech", lambda p, c, backup, still: self._speech(p, c, wav, still=still))
+        return await self._try_choices("speech", lambda p, c, backup, still, trip:
+                                       self._speech(p, c, wav, still=still, trip=trip))
 
     def _resting(self, choice, provider):
         return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()
@@ -441,16 +483,18 @@ class Client:
                 continue
             tried.append(f"{provider.name} ({choice.model})")
             self.on_active(role, provider, choice.model)
+            trip = Trip(self.clock, lambda text: self.report(role, text))
             try:
                 if identity in self.cooldown and not resting:
-                    await self.list_models(provider)
+                    await self.list_models(provider, trip=trip)
                     self.cooldown.pop(identity, None)
                 result = await attempt(provider, choice, index > 0,
-                                       lambda: self._usable(role, choice, provider))
+                                       lambda: self._usable(role, choice, provider), trip)
                 self.cooldown.pop(identity, None)
                 return result
             except ModelError as error:
                 last = error
+                trip.ended("failed", str(error))
                 if not error.retry:
                     break
                 self.cooldown[identity] = self.clock() + 60

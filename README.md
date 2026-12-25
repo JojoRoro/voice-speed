@@ -61,7 +61,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 - **Take over** by moving the mouse. The agent pauses until you press Continue.
 - **Approve.** Risky actions wait for you, with a picture of the target. These include Enter, shortcuts, commands, and anything that may send, buy or delete something. No answer within 90 seconds means no. Your voice never counts as approval.
 - **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. You can change these.
-- **Log.** Every step is listed in the window. It stays in memory unless you save it.
+- **Log.** Every step is listed in the window with its exact time and how long after the entry above it came. It also shows when each request was sent and answered, how long each action took, and what the time of the whole task went to. It stays in memory unless you save it.
 
 ## Limits
 

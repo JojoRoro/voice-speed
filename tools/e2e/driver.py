@@ -21,6 +21,7 @@ from store import Choice, Provider
 from voice import Recorder
 
 plan = json.loads(os.environ["PLAN"])
+logs = []
 
 
 def activate(app):
@@ -52,6 +53,7 @@ def activate(app):
         record(kind, text, tell)
 
     window.log = log
+    logs.append(window.log_text)
     window.scope_choice.set_selected(1 if plan["scope"] == "screen" else 0)
     print("ACCESS", window.access, window.details.replace("\n", " / "), flush=True)
     window.present()
@@ -75,7 +77,7 @@ def activate(app):
         return True
 
     def finished():
-        if window.current in ("idle", "stopped") and len(window.entries) > 1 and not window.task:
+        if window.current in ("idle", "stopped") and any(entry[2] == "request" for entry in window.entries) and not window.task:
             print("STATE", window.current, window.detail_label.get_label(), "|", window.money.get_label(), flush=True)
             GLib.timeout_add(int(plan.get("linger", 0) * 1000) or 1, app.quit)
             return False
@@ -111,4 +113,5 @@ def activate(app):
 app = Adw.Application(application_id=app_main.APP_ID)
 app_main.prepare(app)
 app.connect("activate", activate)
+app.connect("shutdown", lambda *_: print("LOG FILE", logs[0](), flush=True))
 app.run([])

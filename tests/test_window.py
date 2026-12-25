@@ -16,6 +16,7 @@ try:
 except (ImportError, ValueError) as error:
     raise unittest.SkipTest(f"Run window tests in the GNOME runtime: {error}") from error
 
+from agent import Watch
 from store import Choice, Provider, Store
 
 if not Gdk.Display.get_default():
@@ -81,7 +82,7 @@ class WindowTests(unittest.TestCase):
         return asyncio.get_event_loop_policy().get_event_loop().run_until_complete(asyncio.wait_for(work, 10))
 
     def logged(self, kind):
-        return [text for _, k, text in self.window.entries if k == kind]
+        return [text for *_, k, text in self.window.entries if k == kind]
 
     def test_consent_for_each_receiver_and_kind(self):
         home, cloud = self.settings.providers
@@ -246,6 +247,7 @@ class WindowTests(unittest.TestCase):
 
         class FailingAgent:
             def __init__(_self, *arguments):
+                _self.watch = Watch(monotonic)
                 _self.notes = [*arguments[-1], "Click “Menu”: Done."]
                 self.earlier = arguments[-1]
 
@@ -408,7 +410,8 @@ class WindowTests(unittest.TestCase):
         window, told = self.window, []
         window.mic.set_active(True)
         window.hands = SimpleNamespace(interrupt=told.append, stop=lambda: None, obstacle=None, busy=False)
-        window.agent = SimpleNamespace(tell=told.append, pause=lambda: told.append("pausing"))
+        window.agent = SimpleNamespace(tell=told.append, pause=lambda: told.append("pausing"),
+                                       watch=Watch(monotonic))
         window.task = SimpleNamespace(cancel=lambda: told.append("cancelled"))
         window.recorder.say(True)
         self.assertEqual(told, [main.TALKING])  # the hands stop before anything is understood
@@ -486,6 +489,30 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(window.clear_button.get_sensitive())
         self.open("screen")
         self.assertEqual(self.earlier, [])
+
+    def test_the_log_has_exact_times(self):
+        window = self.window
+        window.log("request", "Open the menu")
+        before = monotonic()
+        while monotonic() - before < .03:
+            pass
+        window.client.report("actor", "sent 412 kB to Home, eyes.")
+        self.assertRegex(window.log_text(), r"^Voice Speed, \d{4}-\d\d-\d\d\. .*\n\n"
+                         r"\d\d:\d\d:\d\d\.\d{3}  \+0\.000  You: Open the menu\n"
+                         r"\d\d:\d\d:\d\d\.\d{3}  \+0\.0[3-9]\d  Timing: Main model: sent 412 kB to Home, eyes\.\n$")
+
+        self.settings.roles["speech"] = [Choice("cloud", "ears")]
+        window._shortcut("talk", True)
+        self.assertEqual(self.logged("timing")[-1], "You started to talk.")
+
+    def test_stopping_comes_before_the_log(self):
+        """Whatever goes wrong with the log, sharing and input have ended by then."""
+        done = []
+        self.window.hands = SimpleNamespace(stop=lambda: done.append("hands"), busy=False)
+        self.window.portal = SimpleNamespace(close=lambda: done.append("portal"))
+        self.window.agent = SimpleNamespace(watch=SimpleNamespace(summary=lambda: done.append("log") or "Took 1 s"))
+        self.window.stop("Stopped by you")
+        self.assertEqual((done[0], done[-2:]), ("hands", ["portal", "log"]))
 
     def test_clear_ends_a_running_task(self):
         window, ended = self.window, []

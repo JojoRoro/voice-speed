@@ -8,11 +8,11 @@ X11_OUT = shut_out_x11()  # first, before anything starts a thread
 import asyncio
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 import math
 import os
 import secrets
 import sys
-import time
 from time import monotonic
 
 import gi
@@ -26,6 +26,7 @@ from agent import Agent, Problem
 from bar import Bar
 from eyes import Eyes
 from hands import Hands
+from hearing import RATE
 from models import Client, ModelError
 from portal import Portal
 from reasoning import LABELS
@@ -48,7 +49,8 @@ STATES = {
     "stopped": ("Stopped", "media-playback-stop-symbolic"),
 }
 MARKS = {"request": "You", "action": "Action", "decision": "Decision", "result": "Result", "say": "Agent",
-         "done": "Finished", "problem": "Problem", "check": "Check", "session": "Session"}
+         "done": "Finished", "problem": "Problem", "check": "Check", "session": "Session", "timing": "Timing"}
+ROLES = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech"}
 SCOPES = ("window", "screen")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
 YES = ("yes", "yes please", "ok", "okay", "allow", "allow once", "ja", "ja bitte", "erlauben")
@@ -80,7 +82,8 @@ class Window(Adw.ApplicationWindow):
     def __init__(self, app, store=None, recorder=None):
         super().__init__(application=app, title="Voice Speed", default_width=460, default_height=640)
         self.store = store or Store(os.path.join(GLib.get_user_config_dir(), "settings.json"), Vault())
-        self.client = Client(self.store, self.active_model, consent=self.consent)
+        self.client = Client(self.store, self.active_model, consent=self.consent,
+                             report=lambda role, text: self.log("timing", f"{ROLES[role]}: {text}"))
         self.recorder = recorder or Recorder()
         self.access, self.details = inspect_access(X11_OUT)
         self.portal = self.eyes = self.hands = self.agent = self.task = None
@@ -88,9 +91,10 @@ class Window(Adw.ApplicationWindow):
         self.keys = {}  # shortcut name -> key description
         self.waiting = None  # future for an answer from the user
         self.approval = None  # Approval while an action needs one
-        self.entries = []  # (time, kind, text), the session log
+        self.entries = []  # (time, seconds since the one before, kind, text), the session log
+        self.logged = 0.0  # when the newest one was added
         self.following = True  # keep the newest log entry in view, until the user scrolls up
-        self.unshown = []  # (kind, text) of entries without a row yet
+        self.unshown = []  # entries without a row yet
         self.past = deque(maxlen=3)  # what the last tasks did, one list of notes for each
         self.receivers = set()  # addresses that know about them
         self.floating = False  # KDE keeps our small bar on top, see tools/start.sh
@@ -302,8 +306,10 @@ class Window(Adw.ApplicationWindow):
         While the agent decides and acts, new rows wait for the next state. Otherwise this window
         would change the screen that the agent compares, and it would hold back its own keys.
         """
-        self.entries.append((time.strftime("%H:%M:%S"), kind, text))
-        self.unshown.append((kind, text))
+        before, self.logged = self.logged, monotonic()
+        entry = (datetime.now().strftime("%H:%M:%S.%f")[:-3], self.logged - before if self.entries else 0.0, kind, text)
+        self.entries.append(entry)
+        self.unshown.append(entry)
         if tell or kind in ("request", "action", "say", "done"):
             self.bar.say(kind, text)
         if not self.agent:
@@ -323,14 +329,19 @@ class Window(Adw.ApplicationWindow):
     def _scrolled(self, place):
         self.following = place.get_value() + place.get_page_size() >= place.get_upper() - 20
 
-    def _add_row(self, kind, text):
+    def _add_row(self, when, passed, kind, text):
         if kind == "request":
             self.following = True
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_start=8, margin_end=8,
                       margin_top=5, margin_bottom=5)
         style = {"problem": "warning", "done": "success", "request": "accent"}.get(kind, "dim-label")
-        box.append(Gtk.Label(label=MARKS[kind], xalign=0, css_classes=["caption-heading", style]))
-        box.append(Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, selectable=True, can_focus=False))
+        head = Gtk.Box(spacing=8)
+        head.append(Gtk.Label(label=MARKS[kind], xalign=0, hexpand=True, css_classes=["caption-heading", style]))
+        head.append(Gtk.Label(label=f"{when}  +{passed:.3f} s", css_classes=["caption", "dim-label", "numeric"],
+                              tooltip_text="When it happened, and how long after the entry above"))
+        box.append(head)
+        box.append(Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=2, selectable=True, can_focus=False,
+                             css_classes=["caption", "dim-label"] if kind == "timing" else []))
         self.rows.append(Gtk.ListBoxRow(child=box, activatable=False, focusable=False))
         self.stack.set_visible_child(self.scroller)
 
@@ -340,9 +351,8 @@ class Window(Adw.ApplicationWindow):
         self.money.set_label(f"{steps} of {limit.max_steps} steps · {price}")
 
     def active_model(self, role, provider, model):
-        names = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech"}
         what = "voice" if role == "speech" else "pictures and text"
-        self.where = f"{names[role]}: {model}. Sending {what} to {provider.name} ({provider.address.where})."
+        self.where = f"{ROLES[role]}: {model}. Sending {what} to {provider.name} ({provider.address.where})."
         if role != "speech":
             self.state(self.current)
 
@@ -451,8 +461,12 @@ class Window(Adw.ApplicationWindow):
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
                 self.turn += 1
                 self.task = self.agent = None
-                if self.portal and not well:
+                closing = self.portal and not well
+                if closing:
                     self._close_session()
+                if agent:
+                    self.log("timing", agent.watch.summary())
+                if closing:
                     self.log("session", "Sharing and input are off.")
                 self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
                 self.state("idle")
@@ -793,10 +807,12 @@ class Window(Adw.ApplicationWindow):
         """The user starts to talk. The agent's hands stop right now, and it waits for the words."""
         if self.hands:
             self.hands.interrupt(TALKING)
+        self.log("timing", "You started to talk.")
         self._show_state()
 
     def _words(self, sound, turn=None):
         if sound:
+            self.log("timing", f"You finished talking. {(len(sound) - 44) / 2 / RATE:.2f} s of sound.")
             self.heard.append((sound, turn))
             if not self.talking:
                 self.talking = spawn(self._recognise())
@@ -815,6 +831,7 @@ class Window(Adw.ApplicationWindow):
                         self.mic.set_active(False)
                     continue
                 if turn is None and "".join(c for c in text.lower() if c.isalnum() or c == " ").strip() in NOTHING:
+                    self.log("timing", f"“{text}” was ignored, because it says nothing.")
                     continue
                 if not text:
                     self.log("problem", "No speech was recognised.", tell=True)
@@ -866,6 +883,7 @@ class Window(Adw.ApplicationWindow):
             self.hands.stop()
         self._let_go()
         self.mic.set_active(False)
+        agent = self.agent
         for task in (self.task, self.talking):
             if task:
                 task.cancel()
@@ -874,9 +892,11 @@ class Window(Adw.ApplicationWindow):
         active = self.portal is not None
         self._close_session()
         self.where = ""
+        self.state("stopped")
+        if agent:
+            self.log("timing", agent.watch.summary())
         if active or self.entries:
             self.log("session", f"{reason.rstrip('.')}. Sharing and input are off.")
-        self.state("stopped")
 
     def _close_session(self):
         """End sharing, input and recording."""
@@ -940,9 +960,15 @@ class Window(Adw.ApplicationWindow):
             dialog.connect("response", lambda _d, answer: answer == "open" and self.open_settings())
             dialog.present(self)
 
+    def log_text(self):
+        """The whole log, with the time of every entry and how long after the one before it came."""
+        lines = [f"{when}  +{passed:.3f}  {MARKS[kind]}: {text}" for when, passed, kind, text in self.entries]
+        return "\n".join([f"Voice Speed, {datetime.now():%Y-%m-%d}. The second column is the seconds since the line above.",
+                          "", *lines, ""])
+
     def _save_log(self, *_):
         dialog = Gtk.FileDialog(title="Save log", initial_name="voice-speed-log.txt")
-        text = "".join(f"{when}  {MARKS[kind]}: {words}\n" for when, kind, words in self.entries)
+        text = self.log_text()
 
         def chosen(_dialog, result):
             try:

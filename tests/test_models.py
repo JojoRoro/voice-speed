@@ -140,6 +140,29 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(json.loads(body), dict(model="model", stream=True,
                                                messages=[dict(role="user", content="test")]))
 
+    def test_times_for_the_log(self):
+        lines = []
+        self.client.report = lambda role, text: lines.append(f"{role} {text}")
+        moments = iter(range(100))
+        self.client.clock = lambda: next(moments)
+        usage = b'data: {"choices":[],"usage":{"completion_tokens":85,"completion_tokens_details":{"reasoning_tokens":40}}}\n'
+        self.one.responses.append((500, {}))
+        self.two.responses.append(event("ok", "stop") + usage + DONE)
+        self.ask()
+        sent, failed, again, answered = lines
+        self.assertRegex(sent, r"^actor sent \d+ kB to First, model\.$")
+        self.assertRegex(failed, r"^actor failed after \d\.00 s \(uploaded 1\.00 s, server replied 2\.00 s\)\. \w.*500")
+        self.assertRegex(again, r"^actor sent \d+ kB to Second, backup\.$")
+        self.assertEqual(answered, "actor answered after 4.00 s (uploaded 1.00 s, server replied 2.00 s, first word 3.00 s). "
+                                   "It wrote 85 tokens, 40 of them to think.")
+
+        lines.clear()
+        self.store.settings.roles["speech"] = [self.preferred]
+        self.one.responses.append({"text": "hello"})
+        self.run_async(self.client.transcribe(bytes(32000)))
+        self.assertRegex(lines[0], r"^speech sent 32 kB to First\.$")
+        self.assertRegex(lines[1], r"^speech answered after [\d.]+ s \(uploaded [\d.]+ s, server replied [\d.]+ s\)\.$")
+
     def test_router(self):
         self.one.responses.extend([event("ok", "stop") + b'data: {"choices":[],"usage":{"cost":0.025}}\n' + DONE, OK])
         self.preferred.reasoning = "none"
@@ -341,8 +364,8 @@ class ModelTests(unittest.TestCase):
         self.two.responses.extend([LIST, OK])
         real = self.client.list_models
 
-        async def list_models(provider, key=None):
-            result = await real(provider, key)
+        async def list_models(provider, **others):
+            result = await real(provider, **others)
             self.store.settings.remote_backup["actor"] = False
             return result
 

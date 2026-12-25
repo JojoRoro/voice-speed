@@ -10,6 +10,7 @@ The parts it needs are passed in, so tests can run it with a fake model, screen 
 import asyncio
 import base64
 import re
+from contextlib import contextmanager
 from math import dist
 from time import monotonic
 
@@ -42,6 +43,33 @@ class Problem(Exception):
     """Ends the task with a message for the user."""
 
 
+class Watch:
+    """Adds up what the time of a task goes to."""
+
+    def __init__(self, clock):
+        self.clock, self.what, self.since, self.times = clock, "other", clock(), {"other": 0.0}
+
+    def switch(self, what):
+        now = self.clock()
+        self.times[self.what] = self.times.get(self.what, 0.0) + now - self.since
+        before, self.what, self.since = self.what, what, now
+        return before
+
+    @contextmanager
+    def on(self, what):
+        before = self.switch(what)
+        try:
+            yield
+        finally:
+            self.switch(before)
+
+    def summary(self):
+        self.switch(self.what)
+        parts = [f"{seconds:.2f} s {what}" for what, seconds in sorted(self.times.items(), key=lambda item: -item[1])
+                 if seconds >= .005]
+        return f"The task took {sum(self.times.values()):.2f} s: {', '.join(parts) or 'nothing happened'}."
+
+
 class Agent:
     def __init__(self, goal, client, eyes, hands, ui, settings, past=(), clock=monotonic, sleep=asyncio.sleep):
         self.goal, self.client, self.eyes, self.hands = goal, client, eyes, hands
@@ -55,6 +83,9 @@ class Agent:
         self.steps = self.good = self.stage = self.refused = self.unproven = 0
         self.cost, self.cost_known = 0.0, True
         self.started, self.waited = clock(), 0.0
+        self.watch = Watch(clock)
+        self.begun = None  # when the current step began
+        self.pressed = self.released = None  # when the input of the last action began and ended
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
         self.closer = None  # the point the model looks at more closely, until its next action
         self.view = None  # edges of the closer view that the model has right now
@@ -103,7 +134,7 @@ class Agent:
         if self.hands:
             self.hands.obstacle = None  # whatever happened before this task
         while True:
-            await self._user(self.ui.quiet())  # words on their way belong into the next request
+            await self._calm(self.ui.quiet())  # words on their way belong into the next request
             if self.pausing:
                 await self._pause("Paused by you.")
             try:
@@ -119,9 +150,12 @@ class Agent:
         if not await self._within_limits(self.steps):
             return "Stopped at the limit."
         self.steps += 1
+        before, self.begun = self.begun, self.clock()
+        self.ui.log("timing", f"Step {self.steps} begins." +
+                    (f" The one before took {self.begun - before:.2f} s." if before is not None else ""))
         self.news.clear()  # the model hears about it now
         reply = await self._ask("actor", self._actor_messages)
-        await self._user(self.ui.quiet())  # whoever talks may be about to change everything
+        await self._calm(self.ui.quiet())  # whoever talks may be about to change everything
         if self._overtaken("Your last reply"):
             return None
         try:
@@ -151,18 +185,23 @@ class Agent:
 
     async def _ask(self, role, build):
         self.ui.state("thinking" if role == "actor" else "checking")
-        sent = False
+        sent = None
 
         async def messages():
             nonlocal sent
+            self.watch.switch("taking pictures")
             result = await build()
-            sent = True
+            self.watch.switch("waiting for models")
+            sent = self.clock()
             return result
 
         try:
-            reply = await self._unless_news(self.client.ask(role, messages))
+            with self.watch.on("waiting for models"):
+                reply = await self._unless_news(self.client.ask(role, messages))
         except Interrupted:
-            if sent:
+            self.ui.log("timing", (f"The request was dropped after {self.clock() - sent:.2f} s" if sent is not None else
+                                   "Nothing was sent") + f", because you {'said something new' if self.told else 'paused'}.")
+            if sent is not None:
                 self.cost_known = False  # the provider may charge for what it had written so far
             raise
         if role == "actor":
@@ -293,7 +332,7 @@ class Agent:
             self.unproven += 1
             self.notes.append(f"You said done, but a check disagrees: {verdict[1]}")
             return False
-        await self._user(self.ui.quiet())
+        await self._calm(self.ui.quiet())
         if self._overtaken("Your done"):
             return False
         self.ui.log("done", action.text)
@@ -324,16 +363,20 @@ class Agent:
             self.notes.append(f"Not done: the user's keyboard layout cannot type {bad}.")
             self.loops.failed = True
             return
-        await self._user(self.ui.free())  # never act while the user types or talks
+        await self._calm(self.ui.free())  # never act while the user types or talks
         if self._overtaken(text) or not await self._allowed(action, text):
             return
-        await self._user(self.ui.quiet())  # the approval can have taken a while
+        await self._calm(self.ui.quiet())  # the approval can have taken a while
         if self._overtaken(text):
             return
         self.ui.state("acting", text)
+        self.ui.log("timing", "The action starts.")
+        start, self.pressed, self.released = self.clock(), None, None
         try:
-            result, worked = await self._perform(action)
+            with self.watch.on("acting"):
+                result, worked = await self._perform(action)
         except TakenOver as reason:
+            self.ui.log("timing", f"The action was interrupted. {reason} {self._took(start)}")
             self.notes.append(f"{text}: interrupted. {reason} It may have happened only in part.")
             self.loops.failed = True
             if self.ui.speaking():
@@ -342,11 +385,20 @@ class Agent:
                 await self._pause(str(reason))
             return
         self.ui.log("result", result)
+        self.ui.log("timing", self._took(start))
         self.notes.append(f"{text}: {result}")
         self.good = self.good + 1 if worked else 0
         if self.good >= 3:
             self.stage = 0
         await self._trouble(self.loops.step(action, self.eyes.latest.thumb(), worked))
+
+    def _took(self, start):
+        now = self.clock()
+        text = f"It took {now - start:.2f} s"
+        if self.pressed is None:
+            return text + ", without a click or key."
+        text += f": {self.pressed - start:.2f} s before the input, {(self.released or now) - self.pressed:.2f} s input"
+        return text + (f", {now - self.released:.2f} s watching the screen." if self.released else ".")
 
     async def _allowed(self, action, text):
         reasons = must_ask(action)
@@ -435,6 +487,7 @@ class Agent:
         if self._reached(self.steps - 1):
             return None, "Not done: a limit was reached first."
 
+        self.pressed = self.clock()
         if a.kind in ("click", "double_click"):
             await hands.click(count=2 if a.kind == "double_click" else 1)
         elif a.kind == "right_click":
@@ -455,6 +508,7 @@ class Agent:
                               "Check the newest picture before you go on.")
         elif a.kind == "key":
             await hands.press(a.keys)
+        self.released = self.clock()
         return before, None
 
     async def _type(self, text):
@@ -584,9 +638,17 @@ class Agent:
         """Time spent waiting for the user does not count against the limit."""
         since = self.clock()
         try:
-            return await waiting
+            with self.watch.on("waiting for you"):
+                return await waiting
         finally:
             self.waited += self.clock() - since
+
+    async def _calm(self, waiting):
+        """Wait until the user is done with something, and log it if that took a while."""
+        since = self.clock()
+        await self._user(waiting)
+        if (took := self.clock() - since) >= .05:
+            self.ui.log("timing", f"Waited {took:.2f} s until you were done.")
 
 
 def _text(text):
