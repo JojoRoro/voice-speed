@@ -1,4 +1,4 @@
-"""The microphone: while a key is held, or left on and waiting for a voice.
+"""The microphone: left on and waiting for a voice.
 
 Sound stays in memory. Only recordings with a voice go to the chosen speech provider.
 """
@@ -52,16 +52,13 @@ class Recorder:
 
     @property
     def speaking(self):
-        """The user talks right now, or holds the key to do so."""
-        return self.live and (self._ears is None or self._ears.speaking)
-
-    def start(self):
-        """Record everything until stop(). Raises RuntimeError with a message for the user."""
-        self._open(f"{self._source} ! {SOUND}")
+        """The user talks right now."""
+        return self.live and self._ears is not None and self._ears.speaking
 
     def listen(self, begins, ends, lost):
         """Leave the microphone on. Calls begins() when a voice starts, ends(wav) after the last word,
-        ends(None) if it was somebody else after all, and lost(message) if the microphone goes away. Raises RuntimeError as well.
+        ends(None) if it was somebody else after all, and lost(message) if the microphone goes away. Raises RuntimeError with
+        a message for the user.
         """
         self._calls = begins, ends, lost
         self._echo = self._speakers is not None
@@ -150,7 +147,7 @@ class Recorder:
         """Close the microphone. Returns a WAV file as bytes, or None if there is nothing that could be speech."""
         if not self._pipeline:
             return None
-        sound = self._ears.finish() if self._ears else self._take()
+        sound = self._ears.finish()
         self.cancel()
         if not sound or len(sound) < RATE * 2 * .3:
             return None

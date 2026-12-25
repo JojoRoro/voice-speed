@@ -21,7 +21,8 @@ SESSION = "org.freedesktop.portal.Session"
 SHORTCUT_KEYS = {
     "stop": ("Stop the agent", "LOGO+SHIFT+BackSpace"),
     "allow": ("Allow the action shown", "LOGO+SHIFT+Return"),
-    "talk": ("Hold to talk", "LOGO+SHIFT+space"),
+    "talk": ("Turn the microphone on or off", "LOGO+SHIFT+space"),  # once held to talk, so KDE knows this name
+    "type": ("Type to the agent", "LOGO+SHIFT+t"),
 }
 MONITOR, WINDOW = 1, 2
 KEYBOARD_AND_POINTER = 1 | 2
@@ -41,7 +42,7 @@ class Portal:
     on_stop(reason): called at most once. Pending setup is already cancelled,
     but sessions stay open so the caller can release held input. The caller
     must then call close().
-    on_shortcut(name, pressed): "allow" or "talk" went down or up.
+    on_shortcut(name, pressed): "allow", "talk" or "type" went down or up.
     """
 
     def __init__(self, on_error, on_stop, on_shortcut=lambda name, pressed: None):

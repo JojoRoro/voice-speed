@@ -182,6 +182,12 @@ class Bar(Gtk.Window):
         self.keyboard.set_active(False)
         self.set_focus(None)
 
+    def type(self):
+        """The user wants to type, wherever the keyboard is now."""
+        if self.keyboard.get_visible():
+            self.keyboard.set_active(True)
+        self.entry.grab_focus()
+
     def _sent(self, *_):
         if not self.entry.get_text():
             self.quiet()

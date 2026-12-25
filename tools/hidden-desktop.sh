@@ -44,7 +44,8 @@ cat > "$HIDDEN/config/kglobalshortcutsrc" <<CONF
 _k_friendly_name=io.github.JojoRoro.VoiceSpeed
 allow=Meta+Shift+Return,Meta+Shift+Return,Allow the action shown
 stop=Meta+Shift+Backspace,Meta+Shift+Backspace,Stop the agent
-talk=Meta+Shift+Space,Meta+Shift+Space,Hold to talk
+talk=Meta+Shift+Space,Meta+Shift+Space,Turn the microphone on or off
+type=Meta+Shift+T,Meta+Shift+T,Type to the agent
 CONF
 printf '[Wallet]\nEnabled=%s\nFirst Use=false\n' "${WALLET:-false}" > "$HIDDEN/config/kwalletrc"
 # ABOVE=1 keeps the app's window visible, as the README suggests.

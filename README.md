@@ -41,9 +41,20 @@ While something is shared, a small bar at the top of the screen takes the place 
 
 The agent remembers your last three tasks until the app closes, so "no, the other one" works after a stop. **Clear** in the window, or the bin on the bar, forgets them, empties the log and drops a task that still runs. Sharing goes on.
 
+These keys work from anywhere while something is shared. Your desktop asks you to confirm them, and you can choose others there:
+
+| Keys | |
+| --- | --- |
+| Meta+Shift+Space | Turn the microphone on or off |
+| Meta+Shift+T | Type to the agent. Enter sends, Escape returns the keyboard to your window |
+| Meta+Shift+Return | Allow the action shown |
+| Meta+Shift+Backspace | Stop |
+
+If the agent is using mouse or keyboard when you start to type, it pauses. Your message lets it go on.
+
 ## Talking
 
-With a speech model set up, press the microphone button once and leave it on. Then just talk:
+With a speech model set up, press the microphone button or Meta+Shift+Space once and leave it on. Then just talk:
 
 - As soon as you start, the agent's mouse and keyboard stop. When you pause for about a second, your words are turned into text. A request that is still running is dropped, and the agent goes on with what you said. If nothing runs, your words start a new task.
 - While you say nothing, nothing happens and no sound leaves your computer. The app itself notices when there is a voice.
@@ -52,7 +63,7 @@ With a speech model set up, press the microphone button once and leave it on. Th
 - "Stop", "pause" and "clear the context" work at once, without the model.
 - Stopping always turns the microphone off, and it is never on when the app opens.
 
-In a noisy room, hold Meta+Shift+Space while you talk instead. With **Ask before every action**, your words wait in the text field until you press the button.
+With **Ask before every action**, your words wait in the text field until you press the button.
 
 Without the script from `start.sh`, the app keeps its normal window. To keep that one visible, open its menu with Alt+F3 and choose **More Actions → Keep Above Others**.
 
@@ -76,7 +87,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 - A model could use a terminal, browser or settings window that is visible on the shared screen.
 - Your provider receives pictures of everything you share, what you ask, and notes about your last tasks if it worked on those too. The app names each provider before anything is sent to it for the first time.
 - With one window shared, the agent can only look, because keys and clicks could land in other windows.
-- One screen at a time. The microphone is only open while you hold the shortcut or its button is on.
+- One screen at a time. The microphone is only open while its button is on.
 
 ## Permissions
 

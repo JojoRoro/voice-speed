@@ -55,6 +55,7 @@ SCOPES = ("window", "screen")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
 YES = ("yes", "yes please", "ok", "okay", "allow", "allow once", "ja", "ja bitte", "erlauben")
 TALKING = "You started to talk."
+TYPING = "You started to type."
 # Said as the whole text, these are for the app and not for the model.
 STOP, PAUSE = ("stop", "stopp"), ("pause", "wait", "warte", "moment")
 CLEAR = ("clear context", "clear the context", "forget everything", "vergiss alles")
@@ -102,9 +103,8 @@ class Window(Adw.ApplicationWindow):
         self.talking = None  # task that turns speech into text
         self.recorder.margin, self.recorder.missed = VOICES[self.store.settings.voices], self._left_out
         self.left_out = None  # when the log last said so
-        self.heard = deque()  # (sound, turn) still to be turned into text. No turn if the microphone was left on
-        self.held = None  # the turn in which the talk key was pressed, while it is held
-        self.turn = 0  # counts up whenever a spoken answer would mean something else
+        self.heard = deque()  # recordings still to be turned into text
+        self.down = set()  # shortcuts that are held, because a held key can repeat itself
         self.where = ""
         self._build()
         self.bar = Bar(self, self._touched)
@@ -433,7 +433,6 @@ class Window(Adw.ApplicationWindow):
         if self.task or not self.store.settings.roles["actor"]:
             return False
         self.log("request", text)
-        self.turn += 1
         self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()]))
         self.refresh()
         return True
@@ -442,7 +441,6 @@ class Window(Adw.ApplicationWindow):
         """Ask the desktop for shortcuts and screen sharing before any request is given."""
         if self.portal or self.task or not self.access or not self.store.settings.roles["actor"]:
             return False
-        self.turn += 1
         self.task = spawn(self._prepare_session(SCOPES[self.scope_choice.get_selected()]))
         self.refresh()
         return True
@@ -463,7 +461,6 @@ class Window(Adw.ApplicationWindow):
             raise
         finally:
             if self.task is asyncio.current_task():
-                self.turn += 1
                 self.task = None
                 self.where = "Still sharing. Press Stop to end it." if self.portal else ""
                 self.state("idle")
@@ -496,7 +493,6 @@ class Window(Adw.ApplicationWindow):
                 steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
                 memory.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
-                self.turn += 1
                 self.task = self.agent = None
                 closing = self.portal and not well
                 if closing:
@@ -554,8 +550,9 @@ class Window(Adw.ApplicationWindow):
             if "stop" in self.keys:
                 self.log("session", f"Stop at any time with {self.keys['stop']}."
                          + (f" Allow a shown action with {self.keys['allow']}." if "allow" in self.keys else "")
-                         + (f" Hold {self.keys['talk']} to talk, or leave the microphone on." if "talk" in self.keys
-                            and settings.roles["speech"] else ""))
+                         + (f" Turn the microphone on or off with {self.keys['talk']}." if "talk" in self.keys
+                            and settings.roles["speech"] else "")
+                         + (f" Type with {self.keys['type']}." if "type" in self.keys else ""))
             elif scope == "screen" and not await self._confirm(
                     "No stop shortcut", "No key is set for stopping the agent. You can only stop it with the Stop "
                     "button or by ending the sharing.", "Continue anyway"):
@@ -746,13 +743,11 @@ class Window(Adw.ApplicationWindow):
 
     async def _answer(self):
         self.waiting = asyncio.get_running_loop().create_future()
-        self.turn += 1
         self.refresh()
         try:
             text = await self.waiting
         finally:
             self.waiting = None
-            self.turn += 1
             self.refresh()
         if self.current == "paused" and text:
             self.agent.tell(text)
@@ -807,8 +802,6 @@ class Window(Adw.ApplicationWindow):
         if not button.get_active():
             self._words(self.recorder.stop())
             return
-        self.recorder.cancel()  # the key could still be held
-        self.held = None
         try:
             self.recorder.listen(self._voice, self._words, self._mic_lost)
         except RuntimeError as error:
@@ -816,24 +809,33 @@ class Window(Adw.ApplicationWindow):
         self._show_state()
 
     def _shortcut(self, name, pressed):
-        if name == "allow" and pressed and self.approval and not self.hands.busy:
+        if not pressed:
+            self.down.discard(name)
+            return
+        if name in self.down:
+            return
+        self.down.add(name)
+        if name == "allow" and self.approval and not self.hands.busy:
             self.decide(True)
-        elif name == "talk" and not pressed and self.held is not None:
-            turn, self.held = self.held, None
-            self._words(self.recorder.stop(), turn)
-        elif name == "talk" and pressed and self.store.settings.roles["speech"] and not self.recorder.live:
-            try:
-                self.recorder.start()
-            except RuntimeError as error:
-                self._mic_lost(str(error))
-                return
-            self.held = self.turn
-            self._voice()
+        elif name == "talk" and (self.mic.get_active() or self.store.settings.roles["speech"]):
+            self.mic.set_active(not self.mic.get_active())
+        elif name == "type":
+            self._type_here()
+
+    def _type_here(self):
+        """Put the keyboard into the text field. What the agent types must not land there, so it pauses."""
+        if self.hands and self.hands.busy:
+            self.hands.interrupt(TYPING)
+        if self.bar.get_visible():
+            self.bar.type()
+        else:
+            self.present()
+            self.entry.grab_focus()
 
     def _let_go(self):
         """Close the microphone and forget what it heard."""
         self.recorder.cancel()
-        self.held = None
+        self.down.clear()
         self.heard.clear()
 
     def _mic_lost(self, message):
@@ -855,10 +857,10 @@ class Window(Adw.ApplicationWindow):
             self.log("timing", f"A voice {difference:.0f} dB quieter than yours was ignored. If that was you, "
                                "talk louder or choose Everyone in the settings.")
 
-    def _words(self, sound, turn=None):
+    def _words(self, sound):
         if sound:
             self.log("timing", f"You finished talking. {(len(sound) - 44) / 2 / RATE:.2f} s of sound.")
-            self.heard.append((sound, turn))
+            self.heard.append(sound)
             if not self.talking:
                 self.talking = spawn(self._recognise())
         self._show_state()
@@ -867,15 +869,15 @@ class Window(Adw.ApplicationWindow):
         """Turn recordings into text, one after the other, and use the text like typed one."""
         try:
             while self.heard:
-                sound, turn = self.heard.popleft()
+                sound = self.heard.popleft()
                 try:
                     text = (await self.client.transcribe(sound)).strip()
                 except ModelError as error:
                     self.log("problem", str(error), tell=True)
-                    if turn is None and not error.retry:  # it would fail again after every sentence
+                    if not error.retry:  # it would fail again after every sentence
                         self.mic.set_active(False)
                     continue
-                if turn is None and "".join(c for c in text.lower() if c.isalnum() or c == " ").strip() in NOTHING:
+                if "".join(c for c in text.lower() if c.isalnum() or c == " ").strip() in NOTHING:
                     self.log("timing", f"“{text}” was ignored, because it says nothing.")
                     continue
                 if not text:
@@ -885,8 +887,8 @@ class Window(Adw.ApplicationWindow):
                 while opening and self.task is opening and not self.agent:  # the desktop asks what to share
                     await asyncio.sleep(.1)
                 self.entry.set_text(text)  # always shown
-                # Step by step, or when the situation changed meanwhile, the user presses the button.
-                same = turn is None and (not opening or self.agent) or turn == self.turn
+                # Step by step, or when nothing came of the task that was just starting, the user presses the button.
+                same = not opening or self.agent
                 if text.lower().strip(" .!?") in STOP or same and self.store.settings.mode != "step":
                     self._submitted()
         finally:
@@ -912,7 +914,6 @@ class Window(Adw.ApplicationWindow):
             self.hands.interrupt("Cleared by you.")
         if task:
             task.cancel()
-            self.turn += 1
         self.past = deque(maxlen=3)
         self.entries.clear()
         self.unshown.clear()
@@ -933,7 +934,6 @@ class Window(Adw.ApplicationWindow):
             if task:
                 task.cancel()
         self.task = self.agent = self.talking = None
-        self.turn += 1
         active = self.portal is not None
         self._close_session()
         self.where = ""

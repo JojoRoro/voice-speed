@@ -25,7 +25,7 @@ logs = []
 
 
 def activate(app):
-    # Never a real microphone. "talk" sends a test tone instead, "ears" uses the virtual one of the hidden desktop.
+    # Never a real microphone. "ears" uses the virtual one of the hidden desktop.
     window = app_main.Window(app, recorder=None if plan.get("ears") else Recorder("audiotestsrc is-live=true", None))
     settings = window.store.settings
     if not settings.providers and plan.get("show") != "start":
@@ -34,7 +34,7 @@ def activate(app):
         settings.roles["actor"] = [Choice(server.id, "fake-vision")]
         if plan.get("judge"):
             settings.roles["judge"] = [Choice(server.id, "fake-judge")]
-        if plan.get("talk") or plan.get("ears"):
+        if plan.get("ears") or plan.get("speech"):
             settings.roles["speech"] = [Choice(server.id, "fake-ears")]
     settings.whole_screen = plan["scope"] == "screen"
     settings.mode = plan.get("mode", "supervised")
@@ -86,11 +86,7 @@ def activate(app):
             window.waiting.set_result("")
         return True
 
-    if plan.get("talk"):
-        for at, pressed in ((1200, True), (2400, False)):
-            GLib.timeout_add(at, lambda pressed=pressed: window._shortcut("talk", pressed) or print(
-                "STATE", window.current, window.detail_label.get_label(), flush=True) or False)
-    elif plan.get("ears"):
+    if plan.get("ears"):
         GLib.timeout_add(1200, lambda: window.mic.set_active(True) or False)
         GLib.timeout_add(int(plan["ears"] * 1000), lambda: app.quit() or False)
         window.recorder.listen = lambda begins, ends, lost, listen=window.recorder.listen: listen(

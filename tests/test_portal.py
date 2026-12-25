@@ -86,7 +86,7 @@ class PortalTests(unittest.TestCase):
         session, offered, _, _ = self.respond(
             p.SHORTCUTS, "BindShortcuts", "(oa(sa{sv})sa{sv})",
             {"shortcuts": V("a(sa{sv})", shortcuts)})
-        self.assertEqual([item[0] for item in offered], ["stop", "allow", "talk"])
+        self.assertEqual([item[0] for item in offered], ["stop", "allow", "talk", "type"])
         bound.assert_called_once_with({name: key for name, key in keys.items() if key})
         return session
 
@@ -150,13 +150,14 @@ class PortalTests(unittest.TestCase):
         self.assertIsNone(self.portal.input_session)
 
     def test_other_shortcuts(self):
-        session = self.bind(stop="A", allow="B", talk="")
+        session = self.bind(stop="A", allow="B", talk="", type="C")
         self.press(session, "allow")
         self.press(session, "talk")
         self.press(session, "talk", "Deactivated")
+        self.press(session, "type")
         self.press("/another/session", "allow")
         self.assertEqual([call.args for call in self.shortcut.call_args_list],
-                         [("allow", True), ("talk", True), ("talk", False)])
+                         [("allow", True), ("talk", True), ("talk", False), ("type", True)])
         self.stop.assert_not_called()
         self.portal.close()
         self.assertFalse(self.bus.signals)

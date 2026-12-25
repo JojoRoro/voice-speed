@@ -29,9 +29,6 @@ main.prepare(APP)
 class FakeRecorder:
     live = speaking = False
 
-    def start(self):
-        self.live = self.speaking = True
-
     def listen(self, begins, ends, lost):
         self.live, self.begins, self.ends, self.lost = True, begins, ends, lost
 
@@ -177,65 +174,63 @@ class WindowTests(unittest.TestCase):
         self.assertIs(self.approve(quick_no), False)
         self.assertIsNone(self.window.approval)
 
-    def speak(self, text, meanwhile=None):
+    def speak(self, text):
         """Ask a question, record, and return the answer that the question got."""
         async def transcribe(_sound):
-            if meanwhile:
-                await meanwhile()
             return text
 
         async def job():
             question = asyncio.ensure_future(self.window._answer())
             await asyncio.sleep(0)
             self.window.client.transcribe = transcribe
-            self.window._shortcut("talk", True)
-            self.window._shortcut("talk", False)
+            self.window.mic.set_active(True)
+            self.window.recorder.say(True)
+            self.window.recorder.say(False)
             await asyncio.wait({self.window.talking})
             await asyncio.sleep(0)
             return question.result() if question.done() else None
         return self.run_(job())
 
-    async def next_question(self):
-        self.window.submit("typed instead")
-        await asyncio.sleep(0)
-        self.next = asyncio.ensure_future(self.window._answer())
-        await asyncio.sleep(0)
-
-    def test_speech_only_answers_its_own_question(self):
-        self.assertEqual(self.speak("Yes, the blue one"), "Yes, the blue one")
-        self.assertEqual(self.window.entry.get_text(), "")
-        self.assertEqual(self.speak("Yes, the blue one", self.next_question), "typed instead")
-        self.assertFalse(self.next.done())
-        self.assertEqual(self.window.entry.get_text(), "Yes, the blue one")
-        self.window.submit("done")
-        self.speak("Stop.", self.next_question)
-        self.assertEqual(self.window.current, "stopped")
-
-    def test_speech_from_before_another_task(self):
-        """Nothing runs, before and after, but a whole task happened in between."""
-        async def job():
-            async def transcribe(_sound):
-                self.window.turn += 2  # what a task does when it starts and ends
-                return "Do it again"
-            self.window.client.transcribe = transcribe
-            self.window._shortcut("talk", True)
-            self.window._shortcut("talk", False)
-            await asyncio.wait({self.window.talking})
-        self.run_(job())
-        self.assertIsNone(self.window.task)
-        self.assertEqual(self.window.entry.get_text(), "Do it again")
-
-    def test_letting_go_of_the_talk_key_always_counts(self):
-        self.window._shortcut("talk", True)
-        self.assertTrue(self.window.recorder.live)
+    def test_the_microphone_key(self):
+        window, on = self.window, []
+        for pressed in (True, True, False, True, False, True, False):  # a held key repeats itself
+            window._shortcut("talk", pressed)
+            on.append((window.recorder.live, window.mic.get_active(), window.bar.mic.get_active()))
+        self.assertEqual([all(state) for state in on], [True, True, True, False, False, True, True])
+        self.assertEqual([any(state) for state in on], [all(state) for state in on])
         self.settings.roles["speech"] = []
-        self.window._shortcut("talk", False)
-        self.assertFalse(self.window.recorder.live)
-        self.window._shortcut("talk", True)
-        self.assertFalse(self.window.recorder.live)
+        window._shortcut("talk", True)
+        self.assertFalse(window.recorder.live)
+        window._shortcut("talk", False)
+        window._shortcut("talk", True)  # nothing to turn on
+        self.assertFalse(window.mic.get_active())
+
+    def test_the_typing_key(self):
+        window, told = self.window, []
+        window._shortcut("type", True)
+        window._shortcut("type", False)
+        self.assertTrue(window.get_focus().is_ancestor(window.entry))
+        window.hands = SimpleNamespace(busy=False, interrupt=told.append, stop=lambda: None)
+        window.portal = SimpleNamespace(close=lambda: None)
+        window.floating = True
+        window._compact(True)
+        window.task, window.agent = SimpleNamespace(cancel=lambda: None), SimpleNamespace()
+        window.state("thinking")
+        window.refresh()
+        self.assertFalse(window.bar.line.get_visible())
+        for busy in (False, True):
+            window.hands.busy = busy
+            window._shortcut("type", True)
+            window._shortcut("type", False)
+            self.assertTrue(window.bar.line.get_visible())
+            self.assertIn("typing", window.bar.get_title())
+        self.assertEqual(told, [main.TYPING])  # only while the agent uses the keyboard
+        window.bar.quiet()
+        self.assertNotIn("typing", window.bar.get_title())
+        window.task = window.agent = window.hands = window.portal = None
 
     def test_removing_the_speech_model_ends_a_recording(self):
-        self.window._shortcut("talk", True)
+        self.window.mic.set_active(True)
         self.settings.roles["speech"] = []
         self.window._settings_changed()
         self.assertFalse(self.window.recorder.live)
@@ -382,7 +377,6 @@ class WindowTests(unittest.TestCase):
         self.run_(waits(lambda: window.entry.set_text("No, the"), lambda: window.entry.set_text("")))
         self.run_(waits(lambda: window._touched(.4), lambda: None))
         window.client.transcribe = lambda _sound: asyncio.sleep(.1, "")
-        self.run_(waits(lambda: window._shortcut("talk", True), lambda: window._shortcut("talk", False)))
         window.mic.set_active(True)
         self.run_(asyncio.wait_for(window.free(), .1))  # the microphone alone is no reason
         self.run_(waits(lambda: window.recorder.say(True), lambda: window.recorder.say(False)))
@@ -435,10 +429,6 @@ class WindowTests(unittest.TestCase):
         self.hear("Go on")
         self.assertEqual((told[-1], window.entry.get_text()), (main.TALKING, "Go on"))
         self.settings.mode = "supervised"
-        # The key does nothing now, so that letting go of it does not turn the microphone off.
-        window._shortcut("talk", True)
-        window._shortcut("talk", False)
-        self.assertTrue(window.recorder.live and window.mic.get_active())
         self.hear(main.ModelError("Busy.", retry=True), main.ModelError("The key is wrong."))
         self.assertEqual((window.recorder.live, window.mic.get_active()), (False, False))
         self.assertEqual(self.logged("problem"), ["Busy.", "The key is wrong."])
@@ -510,7 +500,8 @@ class WindowTests(unittest.TestCase):
                          r"\d\d:\d\d:\d\d\.\d{3}  \+0\.0[3-9]\d  Timing: Main model: sent 412 kB to Home, eyes\.\n$")
 
         self.settings.roles["speech"] = [Choice("cloud", "ears")]
-        window._shortcut("talk", True)
+        window.mic.set_active(True)
+        window.recorder.say(True)
         self.assertEqual(self.logged("timing")[-1], "You started to talk.")
 
     def test_stopping_comes_before_the_log(self):

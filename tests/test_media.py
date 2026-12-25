@@ -69,29 +69,6 @@ class PictureTests(unittest.TestCase):
 
 
 class RecorderTests(unittest.TestCase):
-    def record(self, seconds, source="audiotestsrc is-live=true"):
-        recorder = voice.Recorder(source)
-        recorder.start()
-        self.assertTrue(recorder.live)
-        time.sleep(seconds)
-        return recorder
-
-    def test_recording(self):
-        recorder = self.record(.8)
-        sound = recorder.stop()
-        self.assertFalse(recorder.live)
-        with wave.open(io.BytesIO(sound)) as file:
-            self.assertEqual((file.getnchannels(), file.getsampwidth(), file.getframerate()), (1, 2, 16000))
-            self.assertGreater(file.getnframes(), 6000)
-        self.assertIsNone(recorder.stop())
-
-    def test_too_short_or_cancelled(self):
-        self.assertIsNone(self.record(.05).stop())
-        recorder = self.record(.5)
-        recorder.cancel()
-        self.assertFalse(recorder.live)
-        self.assertIsNone(recorder.stop())
-
     def listen(self, sound, speakers=None, live="", wait=6):
         """What a microphone that is left on makes of this sound."""
         with tempfile.TemporaryDirectory() as folder:
@@ -151,7 +128,7 @@ class RecorderTests(unittest.TestCase):
     def test_no_microphone(self):
         recorder = voice.Recorder("filesrc location=/nonexistent ! wavparse")
         with self.assertRaises(RuntimeError):
-            recorder.start()
+            recorder.listen(None, None, None)
         self.assertFalse(recorder.live)
 
 
