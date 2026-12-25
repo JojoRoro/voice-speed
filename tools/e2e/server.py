@@ -73,7 +73,8 @@ class Handler(BaseHTTPRequestHandler):
         print("request", request["model"], [len(p) for p in pictures], file=log)
         print("story", json.dumps(user["content"][0]["text"][-700:]), file=log)
         if request["model"] == "fake-judge":
-            text = json.dumps({"verdict": "done", "reason": "The practice window shows it."})
+            check = "safety check" in system["content"]
+            text = json.dumps({"verdict": "harmless" if check else "done", "reason": "The practice window shows it."})
         else:
             action = script.pop(0) if script else {"action": "done", "text": "Script finished"}
             colour = action.pop("find", None) if isinstance(action, dict) else None

@@ -33,7 +33,7 @@ flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 2. **Look only.** Choose **One window, look only**, ask something about a window and press Start. Your desktop asks for the shortcuts and which window to share.
 3. **Let it act.** Turn on **Whole-screen control** in Settings under Control, and set the approval mode to **Ask before every action** for your first session. Close private windows, then choose **Whole screen, can act**.
 
-A judge model that checks progress, a planner for when the main model is stuck, backups for each and a speech model for the microphone button are optional.
+A judge model that checks progress and unclear actions, a planner for when the main model is stuck, backups for each and a speech model for the microphone button are optional.
 
 ## The control bar
 
@@ -59,13 +59,18 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 
 - **Stop** with the red button, Meta+Shift+Backspace (you can change the key when your desktop asks), your desktop's sharing indicator, or by closing the app. Stopping ends sharing, input and the microphone.
 - **Take over** by moving the mouse. The agent pauses until you press Continue.
-- **Approve.** Risky actions wait for you, with a picture of the target. These include Enter, shortcuts, commands, and anything that may send, buy or delete something. No answer within 90 seconds means no. Your voice never counts as approval.
+- **Approve.** Actions that need your approval wait for you, with a picture of the target. How many do depends on the approval mode in Settings under Control:
+  - **YOLO** only asks before actions that may send, publish, buy, pay, delete, install, share, sign in, change security settings, answer a permission dialog or run a command. Clicks, links, typing, plain web addresses and searches just happen. Unclear steps, such as Enter in another field, are first checked by the judge model without disturbing you. If it is not sure, fails or is not set up, you are asked. Pick a fast judge.
+  - **Semi-safe** is the default. It also asks before every Enter, risky shortcuts, pasting and telling words, and whenever the model is unsure.
+  - **Ask before every action** and **Look only** do what they say.
+
+  No answer within 90 seconds means no. Your voice never counts as approval.
 - **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. You can change these.
 - **Log.** Every step is listed in the window with its exact time and how long after the entry above it came. It also shows when each request was sent and answered, how long each action took, and what the time of the whole task went to. It stays in memory unless you save it.
 
 ## Limits
 
-- The check for risky actions reads what the model says about its own action and looks for telling words and keys. It can miss something. **Ask before every action** does not depend on it.
+- The check for risky actions reads what the model says about its own action and looks for telling words and keys. It can miss something. YOLO misses more, because it trusts two models that a page on your screen could trick, for example into opening a link that gives something away. **Ask before every action** does not depend on it.
 - The app sees pixels. It cannot always know which window has the keyboard or what a button will do. Text on the screen can trick a model.
 - A model could use a terminal, browser or settings window that is visible on the shared screen.
 - Your provider receives pictures of everything you share, what you ask, and notes about your last tasks if it worked on those too. The app names each provider before anything is sent to it for the first time.

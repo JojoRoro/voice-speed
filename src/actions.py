@@ -322,7 +322,7 @@ def looks_like_command(text):
 
 
 def must_ask(action):
-    """Reasons why supervised mode has to ask first. Empty when none applies."""
+    """Reasons why semi-safe mode ("supervised" in the settings file) has to ask first. Empty when none applies."""
     reasons = []
     if action.kind == "key":
         keys = tuple(k.lower() for k in action.keys)
@@ -355,6 +355,61 @@ def must_ask(action):
     if action.kind in INPUT and action.risk != "none":
         reasons.append(f"it may {RISKS[action.risk]}")
     return reasons
+
+
+# Fields where Enter only opens or finds something. The model names the field, so other hints in the name count against it.
+LOOKUP = re.compile(r"\b(search|(?<!mail )address (bar|field|box)|location bar|url|adress(zeile|leiste)|such(e|feld|leiste))\b", re.IGNORECASE)
+NO_LOOKUP = re.compile(r"mail|message|comment|chat|terminal|konsole|console|command|nachricht|kommentar|befehl", re.IGNORECASE)
+
+
+def _looks_up(text, field):
+    """True when Enter after this text only opens a plain address or searches for something."""
+    if not LOOKUP.search(field) or NO_LOOKUP.search(field) or TELLING.search(field):
+        return False
+    text = text.strip()
+    if not text or "\n" in text or "\t" in text:
+        return False
+    if looks_like_command(text) and not re.search(r"address|adress|url|location", field, re.IGNORECASE):
+        return False  # a launcher's search can run commands
+    if " " in text:  # a search, unless it starts like an address
+        first = text.split()[0]
+        return not re.search(r"[/:]|\..*\?", first)
+    # A long address or one with a query can carry what is on the screen to a stranger.
+    return len(text) <= 100 and not re.search(r"[?#@]", text) and not re.match(r"(?!https?://)\w+:(?!\d)", text)
+
+
+def triage(action, field="", typed=""):
+    """YOLO mode: (reasons to ask the user, reasons to have a second model check first). Both empty: just do it.
+
+    `field` and `typed` say what the agent wrote last and where, for an Enter that comes on its own.
+    """
+    ask, check = [], []
+    if action.kind in INPUT and action.risk not in ("none", "unsure"):
+        ask.append(f"it may {RISKS[action.risk]}")
+    if action.kind == "key":
+        keys = tuple(k.lower() for k in action.keys)
+        if keys == ("shift", "delete"):
+            ask.append("this can delete permanently")
+        elif keys == ("enter",) and looks_like_command(typed) and not LOOKUP.search(field):
+            ask.append("the text looks like a command")
+        elif keys != ("enter",) or not _looks_up(typed, field):
+            check += must_ask(replace(action, risk="none"))
+    elif action.kind == "type":
+        enter = action.enter or "\n" in action.text
+        if enter and looks_like_command(action.text) and not LOOKUP.search(action.target or field):
+            ask.append("the text looks like a command")
+        elif enter and not _looks_up(action.text, action.target or field):
+            check.append("Enter can submit or run something")
+        if "\t" in action.text:
+            check.append("the text contains a Tab")
+        if action.text[0] == " ":
+            check.append("Space can press the selected button")
+    if action.kind in ("click", "double_click", "drag", "type"):
+        # Notes explain a lot in passing, so their words only count when the model has doubts itself.
+        note = action.note if action.kind != "type" and action.risk == "unsure" else ""
+        if word := TELLING.search(f"{action.target or ''} {note}"):
+            check.append(f"“{word[0]}” sounds like something you should decide")
+    return ask, check
 
 
 SECRET = re.compile(r"pass\s*-?(word|code|phrase)|\bpin\b|one.?time|\botp\b|\b2fa\b|(verification|security) code"

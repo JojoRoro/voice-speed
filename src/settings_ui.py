@@ -30,7 +30,10 @@ PROVIDER_PRESETS = (
 )
 
 APPROVAL_MODES = (
-    ("supervised", "Ask before risky actions",
+    ("yolo", "YOLO",
+     "Only asks before things like sending, buying, deleting, installing, signing in or running commands. The judge "
+     "silently checks unclear steps. Without a judge, you are asked about those too."),
+    ("supervised", "Semi-safe",
      "Ordinary actions run; sending, deleting, shortcuts and commands always ask."),
     ("step", "Ask before every action",
      "Every click, key press and typed text waits for your approval. Suggested for your first session."),
@@ -1450,7 +1453,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         # Approval mode
         mode_group = Adw.PreferencesGroup(
             title="Approval mode",
-            description="Choose when the app asks before acting. There is no never-ask mode.",
+            description="Choose when the app asks before acting. Even YOLO asks before big steps.",
         )
         first_radio = None
         self._mode_radios = {}

@@ -14,7 +14,8 @@ from contextlib import contextmanager
 from math import dist
 from time import monotonic
 
-from actions import DIRECTIONS, INPUT, Rejected, aimed, describe, is_secret, must_ask, one_object, parse, plain_answer
+from actions import DIRECTIONS, INPUT, Rejected, aimed, describe, is_secret, must_ask, one_object, parse, \
+    plain_answer, triage
 from hands import NEAR, RIGHT, TakenOver
 import prompts
 from vision import CELLS, Loops, cells, changed, replaced
@@ -89,6 +90,7 @@ class Agent:
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
         self.closer = None  # the point the model looks at more closely, until its next action
         self.view = None  # edges of the closer view that the model has right now
+        self.field = self.typed = ""  # where the agent wrote last and what, until it does something else
         self.warning = None  # from the judge, makes the next action need approval
         self.pausing = False
         self.told = False  # the user added something that the model has not seen yet
@@ -376,6 +378,7 @@ class Agent:
             with self.watch.on("acting"):
                 result, worked = await self._perform(action)
         except TakenOver as reason:
+            self.field = self.typed = ""
             self.ui.log("timing", f"The action was interrupted. {reason} {self._took(start)}")
             self.notes.append(f"{text}: interrupted. {reason} It may have happened only in part.")
             self.loops.failed = True
@@ -401,11 +404,20 @@ class Agent:
         return text + (f", {now - self.released:.2f} s watching the screen." if self.released else ".")
 
     async def _allowed(self, action, text):
-        reasons = must_ask(action)
+        mode = self.settings.mode
+        reasons, unclear = triage(action, self.field, self.typed) if mode == "yolo" else (must_ask(action), [])
         if self.warning:
             reasons.append(f"the judge warns: {self.warning}")
         if action.kind in ("type", "key") and len(self.restless) > CELLS / 2:
-            reasons.append("so much of the screen keeps moving that another window could go unnoticed")
+            (unclear if mode == "yolo" else reasons).append(
+                "so much of the screen keeps moving that another window could go unnoticed")
+        if unclear and not reasons:
+            doubt = await self._doubt(action, text, unclear)
+            if self._overtaken(text):
+                return False
+            if self.settings.mode != mode:  # the user wants other rules now
+                return await self._allowed(action, text)
+            reasons = [*unclear, doubt] if doubt else []
         if self.settings.mode == "step" and not reasons:
             reasons.append("you chose to approve every action")
         if not reasons:
@@ -428,14 +440,57 @@ class Agent:
             self.notes.append(Said(f"The user says: {reply or 'Continue.'}"))
         return False
 
+    async def _doubt(self, action, text, unclear):
+        """Let the judge look at an unclear action. Returns None only if it clearly says that it is harmless."""
+        if not self._has("judge"):
+            return "no judge is set up that could check this"
+        if self._reached(self.steps - 1):
+            return "a limit is reached, so the judge did not check this"
+
+        async def messages():
+            content = [_text(f"Task from the user: {self.goal}\n\nRecent actions:\n{self._story()}\n\n"
+                             f"Next action: {text}\nWhy it is checked: {'; '.join(unclear)}\n\nThe screen:"),
+                       _image(self.seen.jpeg())]
+            if action.x is not None:
+                content += [_text(f"Closer view around the target at x {action.x:g}, y {action.y:g}:"),
+                            _image(self.seen.closer(action.x, action.y)[0])]
+            return [{"role": "system", "content": prompts.CHECK}, {"role": "user", "content": content}]
+
+        try:
+            raw = one_object(await self._ask("judge", messages))
+            verdict, reason = raw.get("verdict"), raw.get("reason", "")
+            if set(raw) - {"verdict", "reason"} or verdict not in ("harmless", "ask") or not isinstance(reason, str):
+                raise Rejected("Unexpected judge reply.")
+        except (Rejected, _model_error()) as error:
+            self.ui.log("problem", f"The judge could not check this action. {error}")
+            return "the judge could not check this"
+        reason = " ".join(reason.split())[:300]
+        self.ui.log("check", f"Judge: {verdict}. {reason}")
+        return None if verdict == "harmless" else f"the judge is not sure: {reason or 'no reason given'}"
+
+    def _remember(self, a):
+        """Keep track of the field that a later Enter belongs to."""
+        if a.kind == "type" and not a.enter and "\n" not in a.text:
+            if a.target:
+                self.field, self.typed = a.target, ""
+            self.typed += a.text
+        elif a.kind == "click":
+            self.field, self.typed = a.target, ""
+        elif a.kind == "key" and a.keys == ["ctrl", "l"]:
+            self.field, self.typed = "Address bar", ""
+        elif a.kind != "key" or a.keys != ["ctrl", "a"]:
+            self.field = self.typed = ""
+
     async def _perform(self, a):
         """Returns (what happened, whether it had a visible effect)."""
         mode = self.settings.mode  # the approval was given, or not needed, under this mode
         with self.hands.action(lambda: self.settings.mode == mode):
             before, obstacle = await self._input(a)
         if obstacle:
+            self.field = self.typed = ""
             await self.sleep(1)  # let the screen settle, or show that it keeps moving
             return obstacle, False
+        self._remember(a)
         if a.kind == "move":
             return "The pointer is there.", True
         after = await self._settled()
@@ -631,6 +686,7 @@ class Agent:
 
     async def _pause(self, reason):
         self.pausing = False
+        self.field = self.typed = ""  # the user may click somewhere else
         self.news.clear()
         await self._user(self.ui.paused(reason))
         if self.hands:

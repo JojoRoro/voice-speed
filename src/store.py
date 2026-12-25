@@ -12,7 +12,7 @@ import address
 import reasoning
 
 ROLES = ("actor", "planner", "judge", "speech")
-MODES = ("supervised", "step", "look")
+MODES = ("yolo", "supervised", "step", "look")
 LIMITS = {"pointer_speed": (200, 5000), "typing_delay": (1, 300), "max_steps": (1, 500),
           "max_minutes": (1, 240), "max_usd": (0.01, 100.0)}
 
@@ -45,7 +45,7 @@ class Settings:
     # Per role: the preferred model first, then backups in order.
     roles: dict = field(default_factory=lambda: {role: [] for role in ROLES})
     remote_backup: dict = field(default_factory=lambda: {role: False for role in ROLES})
-    mode: str = "supervised"
+    mode: str = "supervised"  # called semi-safe in the app
     whole_screen: bool = False
     pointer_speed: int = 900  # logical pixels per second
     typing_delay: int = 40  # milliseconds per character

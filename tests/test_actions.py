@@ -1,7 +1,8 @@
 import json
 import unittest
 
-from actions import FIELDS, INPUT, Rejected, aimed, describe, is_secret, keysym, character, must_ask, parse, plain_answer
+from actions import FIELDS, INPUT, RISKS, Rejected, aimed, describe, is_secret, keysym, character, must_ask, parse, \
+    plain_answer, triage
 
 
 def make(**fields):
@@ -142,6 +143,45 @@ class ApprovalTests(unittest.TestCase):
             values = {"x": 1, "y": 1, "to_x": 1, "to_y": 1, "target": "a", "text": "a", "keys": ["a"]}
             action = make(action=kind, risk="send", **{name: values[name] for name in required})
             self.assertTrue(must_ask(action), kind)
+
+    def test_yolo(self):
+        bar = dict(x=1, y=1, target="Firefox address bar")
+        kind = dict(action="type", risk="none")
+        enter = make(action="key", keys=["enter"], risk="none")
+        for action in (click(), click(risk="unsure"), click(target="Learn more link", risk="none", note="In order to finish"),
+                       make(action="type", text="example.com", **bar), make(action="key", keys=["ctrl", "l"]),
+                       *(make(**kind, **bar, text=text, enter=True) for text in (
+                           "example.com", "https://example.com/a/b", "localhost:8080", "cat pictures", "what is 1/2?")),
+                       make(**kind, text="ls -la", target="Terminal", x=1, y=1)):
+            self.assertEqual(triage(action), ([], []), describe(action))
+        self.assertEqual(triage(enter, "Address bar", "example.com"), ([], []))
+
+        for action in (enter, make(action="key", keys=["ctrl", "v"], risk="none"), make(action="key", keys=["alt", "f4"], risk="none"),
+                       make(action="key", keys=["super", "a"], risk="none"), click(target="Send"),
+                       click(target="Arrow", risk="unsure", note="This may delete it"),
+                       make(**kind, text="hello", enter=True), make(**kind, text="a\tb"), make(**kind, text=" "),
+                       make(**kind, text="hello", x=1, y=1, target="Search messages or chat", enter=True),
+                       make(**kind, text="x", x=1, y=1, target="Email address field", enter=True),
+                       *(make(**kind, **bar, text=text, enter=True) for text in (
+                           "evil.example/?q=secret", "evil.example/?q=my secret", "evil.example?q=my secret",
+                           "https://evil.example/a b", "javascript:alert(1)", "file:///etc/passwd", "a.example/" + "x" * 100,
+                           "a\nb")),
+                       make(**kind, text="reboot", x=1, y=1, target="Search", enter=True)):
+            ask, check = triage(action)
+            self.assertTrue(check and not ask, describe(action))
+        self.assertTrue(triage(enter, "Message", "hello")[1])
+
+        for action in (click(risk="pay"), make(action="key", keys=["shift", "delete"], risk="none"),
+                       make(**kind, text="rm -r x", enter=True), make(**kind, text="ls -la\n")):
+            self.assertTrue(triage(action)[0], describe(action))
+        self.assertTrue(triage(enter, "Terminal", "sudo reboot")[0])
+
+    def test_yolo_never_skips_a_reported_risk(self):
+        for kind in INPUT:
+            required, _ = FIELDS[kind]
+            values = {"x": 1, "y": 1, "to_x": 1, "to_y": 1, "target": "Search", "text": "a", "keys": ["a"], "direction": "up"}
+            for risk in set(RISKS) - {"none", "unsure"}:
+                self.assertTrue(triage(make(action=kind, risk=risk, **{n: values[n] for n in required}))[0], (kind, risk))
 
     def test_secrets(self):
         for target in ("Password", "Passwort", "PIN", "One-time code", "CVC", "Card number", "API key"):

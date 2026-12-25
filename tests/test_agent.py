@@ -446,6 +446,57 @@ class ApprovalTests(unittest.TestCase):
         world.run()
         self.assertEqual([reasons for _, reasons, _ in world.approvals], [["the judge warns: It could send mail"]])
 
+    OPEN = ({"action": "click", "x": 300, "y": 60, "target": "Address bar", "risk": "unsure"},
+            {"action": "type", "text": "example.com"}, {"action": "key", "keys": ["enter"]},
+            click(target="Learn more link", risk="unsure"))
+    HARMLESS = '{"verdict":"harmless","reason":"ok"}'
+    ENTER = {"action": "key", "keys": ["enter"], "risk": "none"}
+
+    def test_yolo_opens_a_link_without_asking(self):
+        world = World(*self.OPEN, DONE, mode="yolo")
+        world.run()
+        self.assertEqual((world.approvals, len(world.events)), ([], 2 + 22 + 2 + 2))
+        world = World(*self.OPEN, DONE)
+        world.run()
+        self.assertEqual(len(world.approvals), 4)
+
+    def test_yolo_lets_the_judge_look_first(self):
+        world = World(self.ENTER, DONE, judge=[self.HARMLESS], mode="yolo")
+        world.run()
+        self.assertEqual((world.approvals, len(world.events)), ([], 2))
+        self.assertIn("safety check", world.stories[1][2])
+        for reply in ('{"verdict":"ask","reason":"It sends"}', '{"verdict":"progress","reason":""}', "harmless", "{}",
+                      '{"verdict":"harmless","reason":"ok","sure":1}', None):
+            world = World(self.ENTER, DONE, judge=reply and [reply], mode="yolo")
+            world.decisions = [False]
+            world.run()
+            self.assertEqual((len(world.approvals), world.events), (1, []), reply)
+
+    def test_yolo_asks_before_consequences_whatever_the_judge_says(self):
+        world = World(click(risk="send"), DONE, judge=[self.HARMLESS], mode="yolo")
+        world.decisions = [False]
+        world.run()
+        self.assertEqual((len(world.approvals), world.events), (1, []))
+
+    def test_yolo_forgets_the_field(self):
+        """Enter is only free right after the text that was written into the field."""
+        for between in (click(target="Page"), {"action": "key", "keys": ["tab"], "risk": "none"}):
+            world = World(*self.OPEN[:2], between, self.ENTER, DONE, mode="yolo")
+            world.run()
+            self.assertEqual(len(world.approvals), 1)
+
+    def test_another_mode_while_the_judge_looks(self):
+        world = World(self.ENTER, DONE, judge=[self.HARMLESS], mode="yolo")
+        ask = world.ask
+
+        async def switch(role, build=None):
+            if role == "judge":
+                world.settings.mode = "step"
+            return await ask(role, build)
+        world.ask, world.decisions = switch, [False]
+        world.run()
+        self.assertEqual((len(world.approvals), world.events), (1, []))
+
 
 class RecoveryTests(unittest.TestCase):
     def test_stages(self):
