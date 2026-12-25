@@ -74,6 +74,7 @@ class Settings:
     called: str = "Computer"  # what people in a conference call the assistant
     computer_sound: bool = False  # a conference also hears what this computer plays, for calls
     max_talk_usd: float = 2.0  # for listening to one conference, without the tasks
+    only_bar: bool = False  # the small bar takes the place of the window even with the workspace
     # "origin kind" pairs the user has been told about, kind is screenshots, text or voice.
     disclosed: list = field(default_factory=list)
     # What only a newer version knows. It is kept, so that switching between releases loses nothing.
@@ -133,7 +134,8 @@ def load(text):
     result.rules = [_only_known(Rules, r) for r in result.rules]
     for rules in result.rules:
         rules.where = _one_of(rules.where, WHERE, "workspace")
-    if any(type(value) is not bool for value in (result.whole_screen, result.computer_sound, *(r.on for r in result.rules))):
+    if any(type(value) is not bool for value in (result.whole_screen, result.computer_sound, result.only_bar,
+                                                *(r.on for r in result.rules))):
         raise ValueError("bad control settings")
     if any(type(value) is not str for value in (result.called, *(t for r in result.rules for t in (r.name, r.text)))):
         raise ValueError("bad text")

@@ -71,6 +71,7 @@ Switch the window to **Conference** for a meeting, in the room or in a call. The
 
 - **Interrupt it by talking.** The first model keeps listening while the agent works. It can add to the running task, stop it, do something urgent first and go back, or put a new task in the queue. "Stop" from somebody who may give tasks works at once, without a model.
 - **Choose who may give tasks.** With **Chosen people**, only the people you tick can. New people appear as "Person 1" after they have talked for a few seconds. Click one to give them a name and allow them. If somebody else asks for something, it is not done, and you can allow them right there. With **Everyone**, everybody can. You can always type.
+- **Full window or only the bar.** The window shows the people, the tasks and the conversation. The [small bar](#the-control-bar) shows a face for each person, the current task and the next one. Click a face to allow or block that person. A tick means they may give tasks, and the ring marks who was recognised last, which comes a few seconds after they talk. If somebody asks without permission, **Allow** appears next to their words. The skip button ends only the current task. Names are changed in the full window.
 - **Settings.** Under Conference you choose what people call it, whether it only acts when asked or also when it would help, whether it also hears the other side of a call, and how much listening may cost.
 - **Models.** It needs a "Conference speech" model that tells people apart. On OpenRouter, Settings lists only those. The listener is optional, otherwise your main model reads along.
 
@@ -84,7 +85,7 @@ You can save the conversation from the menu. Otherwise it is forgotten when the 
 
 ## The control bar
 
-While your screen or a window is shared, a small bar at the top of the screen takes the place of the app's window. With the workspace, the window stays and moves next to it. The bar shows what the agent is doing and what it says, with buttons to talk, type, pause, show the full window with the log, and stop. Drag it wherever you like. The agent cannot see the bar, and its own clicks pass through to what is below.
+While your screen or a window is shared, a small bar at the top of the screen takes the place of the app's window. With the workspace, the window stays and moves next to it, but you can choose the bar there too: press **Show only the small bar** at the top of the window. The list button on the bar brings the window back, and the app remembers your choice. The bar shows what the agent is doing and what it says, with buttons to talk, type, pause, show the full window with the log, and stop. Drag it wherever you like. The agent cannot see the bar, and its own clicks pass through to what is below.
 
 The agent remembers your last three tasks until the app closes, so "no, the other one" works after a stop. **Clear** in the window, or the bin on the bar, forgets them, empties the log and drops a task that still runs. Sharing goes on.
 

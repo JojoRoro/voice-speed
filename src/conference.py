@@ -1,10 +1,17 @@
-"""What the window shows of a conference: the people, the tasks and the conversation. meeting.py decides everything."""
+"""What the window and the small bar show of a conference: the people, the tasks and the conversation.
+
+meeting.py decides everything.
+"""
+
+from time import monotonic
 
 from gi.repository import Adw, GLib, Gtk, Pango
 
 from store import COMMAND
 
 RUNNING, OLD = "running", 3  # finished tasks that stay in the list
+FACES, LATELY = 6, 6  # people that the bar has room for, and lines for which it offers to allow somebody
+STEADY = .7  # seconds that a name has to stay before a click on Allow counts for it
 MARKS = {"waiting": ("content-loading-symbolic", "Waiting"), "done": ("object-select-symbolic", "Done"),
          "failed": ("dialog-warning-symbolic", "Failed"), "stopped": ("media-playback-stop-symbolic", "Stopped")}
 
@@ -58,6 +65,104 @@ class Chip(Gtk.MenuButton):
         self.may.set_active(person.may)
         self.may.set_sensitive(self.meeting.settings.command == "chosen")
         self.set_tooltip_text(f"{person.name} {'may' if self.meeting.may(person) else 'may not'} give tasks")
+
+
+class Face(Gtk.Button):
+    """One person on the bar. A click allows or blocks them. The ring marks who was heard last."""
+
+    def __init__(self, meeting, person):
+        super().__init__(css_classes=["face", "flat", "circular"], focus_on_click=False)
+        self.avatar = Adw.Avatar(size=28, text=person.name, show_initials=True)
+        self.tick = Gtk.Image(icon_name="object-select-symbolic", pixel_size=9, css_classes=["tick"],
+                              halign=Gtk.Align.END, valign=Gtk.Align.END)
+        picture = Gtk.Overlay(child=self.avatar)
+        picture.add_overlay(self.tick)
+        self.set_child(picture)
+        self.connect("clicked", lambda *_: meeting.allow(person, not person.may))
+        self.meeting, self.person = meeting, person
+
+    def show_person(self, last):
+        may, chosen = self.meeting.may(self.person), self.meeting.settings.command == "chosen"
+        self.avatar.set_text(self.person.name)
+        self.tick.set_visible(may)
+        for name, on in (("last", last), ("blocked", not may)):
+            (self.add_css_class if on else self.remove_css_class)(name)
+        self.set_sensitive(chosen)
+        tip = f"{self.person.name} {'may' if may else 'may not'} give tasks."
+        if chosen:
+            tip += f" Click to {'block' if may else 'allow'}."
+        self.set_tooltip_text(tip)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [tip])
+
+
+class Faces(Gtk.Box):
+    """A conference in two short lines, for the bar: the people, what comes next, and who asked in vain."""
+
+    def __init__(self, more):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, visible=False, margin_start=4, margin_end=8, margin_top=4)
+        self.meeting, self._faces, self._asks, self._since = None, {}, None, 0.0
+        self.people = Gtk.Box(spacing=2, visible=False)
+        self.others = Gtk.Button(css_classes=["flat", "circular", "caption"], tooltip_text="Show everybody in the full window",
+                                 focus_on_click=False, visible=False)
+        self.others.connect("clicked", lambda *_: more())
+        self.next = Gtk.Label(xalign=0, hexpand=True, css_classes=["caption", "dim-label"], max_width_chars=1,
+                              ellipsize=Pango.EllipsizeMode.END, margin_start=6)
+        first = Gtk.Box(spacing=2, height_request=34)
+        for widget in (self.people, self.others, self.next):
+            first.append(widget)
+        self.words = Gtk.Label(xalign=0, hexpand=True, max_width_chars=1, ellipsize=Pango.EllipsizeMode.END,
+                               margin_start=6)
+        self.allow = Gtk.Button(label="Allow", valign=Gtk.Align.CENTER, focus_on_click=False)
+        self.allow.connect("clicked", self._allowed)
+        self.asked = Gtk.Box(spacing=8, visible=False, margin_top=2, margin_bottom=4)
+        self.asked.append(self.words)
+        self.asked.append(self.allow)
+        self.append(first)
+        self.append(self.asked)
+
+    def _allowed(self, *_):
+        # Somebody else can ask in the very moment of the click.
+        if self._asks and monotonic() - self._since >= STEADY:
+            self.meeting.allow(self._asks.who, True)
+
+    def show_meeting(self, meeting):
+        if meeting is not self.meeting:
+            for face in self._faces.values():
+                self.people.remove(face)
+            self.meeting, self._faces, self._asks = meeting, {}, None
+        self.set_visible(meeting is not None)
+        if meeting is None:
+            return
+        known = meeting.people.known
+        shown = known[:FACES]
+        for person in [p for p in self._faces if p not in shown]:
+            self.people.remove(self._faces.pop(person))
+        last = next((line.who for line in reversed(meeting.lines) if line.who is not meeting.you), None)
+        for person in shown:
+            if person not in self._faces:
+                self._faces[person] = Face(meeting, person)
+                self.people.append(self._faces[person])
+            self._faces[person].show_person(person is last)
+        self.people.set_visible(bool(shown))
+        self.others.set_visible(len(known) > FACES)
+        self.others.set_label(f"+{len(known) - FACES}")
+
+        waiting = meeting.waiting
+        self.next.set_label(
+            f"Next: {waiting[0].goal}" + (f" · {len(waiting) - 1} more" if len(waiting) > 1 else "") if waiting else
+            "This speech model cannot tell people apart." if not meeting.settings.roles["speakers"] else
+            "People appear here after they have talked for a few seconds." if not known else
+            "Click a person to let them give tasks." if not any(map(meeting.may, known)) else "Nothing else to do.")
+        self.next.set_tooltip_text("\n".join(job.goal for job in waiting) or None)
+        before = self._asks and self._asks.who
+        self._asks = next((line for line in reversed(meeting.lines[-LATELY:]) if line.who and meeting.refused(line)), None)
+        if self._asks and self._asks.who is not before:
+            self._since = monotonic()
+        self.asked.set_visible(self._asks is not None)
+        if self._asks:
+            self.words.set_label(f"{self._asks.who.name}: “{self._asks.text}”")
+            self.words.set_tooltip_text(self._asks.text)
+            self.allow.set_tooltip_text(f"Let {self._asks.who.name} give tasks, starting with this one")
 
 
 class Conference(Gtk.Box):
@@ -118,6 +223,7 @@ class Conference(Gtk.Box):
     def _draw(self):
         self._waiting = False
         self.refresh()
+        self.window.bar.show_meeting(self.window.meeting)
         return False
 
     def refresh(self):

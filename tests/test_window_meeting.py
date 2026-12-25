@@ -152,6 +152,85 @@ class MeetingWindowTests(base.WindowCase):
         self.run_(asyncio.sleep(.05))
         self.assertEqual(list(view._chips), [bob])
 
+    def test_the_bar_can_replace_the_window_in_the_workspace(self):
+        window = self.shared()
+        bar, solid = window.bar, []
+        window.refresh()
+        self.assertFalse(window.shrink.get_visible())  # without start.sh nothing keeps the bar in view
+        window.floating = True
+        window.refresh()
+        self.assertTrue(window.shrink.get_visible())
+        window.shrink.emit("clicked")
+        self.assertEqual((bar.get_visible(), window.get_visible()), (True, False))
+        self.assertTrue(Store(self.path, None).settings.only_bar)
+        bar._region = lambda region: solid.append(region is None)
+        window._acting(True)  # the agent's clicks land in the workspace, so the user can use the bar meanwhile
+        self.assertNotIn(False, solid[:1])
+        bar.full.emit("clicked")
+        self.assertEqual((bar.get_visible(), window.get_visible()), (False, True))
+        self.assertFalse(Store(self.path, None).settings.only_bar)
+        window._compact(True)  # at the start of the next task
+        self.assertFalse(bar.get_visible())
+        window.scope = "screen"
+        window._compact(True)
+        bar.full.emit("clicked")
+        self.assertTrue(bar.get_visible() and window.get_visible())
+        window.shrink.emit("clicked")
+        self.assertTrue(bar.get_visible() and not window.get_visible())
+        self.assertFalse(Store(self.path, None).settings.only_bar)
+
+    def test_a_conference_with_only_the_bar(self):
+        window = self.conference([{"act": "queue", "task": "Open the budget", "lines": [1]},
+                                  {"act": "queue", "task": "Open the calendar", "lines": [1]},
+                                  {"act": "queue", "task": "Open the mail", "lines": [1]}],
+                                 [{"act": "queue", "task": "Close it", "lines": [2]}],
+                                 [{"act": "queue", "task": "Close it", "lines": [2]}], command="chosen")
+        bar, faces = window.bar, window.bar.faces
+        window._compact(True)
+        self.assertTrue(faces.get_visible() and not bar.line.get_visible() and not bar.clear.get_visible())
+        self.assertIn("People appear here", faces.next.get_label())
+        ann, bob = Person("Ann", may=True), Person("Bob")
+        window.meeting.people.known += [ann, bob]
+        window.meeting._add(ann, "open the budget, the calendar and the mail")
+        self.run_(asyncio.sleep(.1))
+        window.state("thinking")
+        self.assertEqual(bar.title.get_label(), "Open the budget")
+        self.assertEqual(faces.next.get_label(), "Next: Open the calendar · 1 more")
+        self.assertTrue(faces._faces[ann].has_css_class("last") and faces._faces[ann].tick.get_visible())
+        self.assertTrue(faces._faces[bob].has_css_class("blocked") and not faces.asked.get_visible())
+        window.state("asking")
+        self.assertEqual(bar.title.get_label(), "Waiting for your answer")
+        # Somebody who may not is refused, and allowed right there.
+        window.meeting._add(bob, "close it")
+        self.run_(asyncio.sleep(.1))
+        self.assertEqual((faces.asked.get_visible(), faces.words.get_label()), (True, "Bob: “close it”"))
+        self.assertTrue(faces._faces[bob].has_css_class("last") and not faces._faces[ann].has_css_class("last"))
+        faces.allow.emit("clicked")  # too early, it could have been meant for somebody else
+        self.assertFalse(bob.may)
+        faces._since -= 1
+        faces.allow.emit("clicked")
+        self.run_(asyncio.sleep(.1))
+        self.assertTrue(bob.may and not faces.asked.get_visible())
+        self.assertEqual([job.goal for job in window.meeting.waiting][-1], "Close it")
+        faces._faces[bob].emit("clicked")
+        self.assertFalse(bob.may)
+        # Only this task ends. The next one starts.
+        self.assertTrue(bar.skip.get_visible())
+        bar.skip.emit("clicked")
+        self.result = asyncio.get_event_loop_policy().get_event_loop().create_future()
+        self.run_(asyncio.sleep(.1))
+        self.assertEqual([job.state for job in window.meeting.jobs][:2], ["stopped", "running"])
+        self.settings.command = "everyone"
+        window.meeting.people.known += [Person(f"Guest {number}") for number in range(6)]
+        window.changed()
+        self.run_(asyncio.sleep(.05))
+        self.assertFalse(faces._faces[bob].get_sensitive() or faces._faces[bob].has_css_class("blocked"))
+        self.assertEqual((len(faces._faces), faces.others.get_label()), (6, "+2"))
+        window.stop("Stopped by you")
+        self.run_(asyncio.sleep(.5))
+        self.assertFalse(faces.get_visible() or bar.skip.get_visible())
+        self.assertEqual(bar.body.get_size_request()[0], 460)
+
     def test_a_conference_needs_a_model_that_tells_people_apart(self):
         self.settings.roles["speakers"] = []
         self.settings.command = "chosen"

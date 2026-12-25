@@ -40,4 +40,5 @@ if sys.argv[1] != "first":
         settings.rules.append(store_code.Rules("Mail", "Write in German.", False, "workspace"))
         settings.roles["speakers"] = [Choice(settings.providers[0].id, "ears")]
         settings.command, settings.computer_sound = "everyone", True
+        settings.only_bar = True
         store.save()

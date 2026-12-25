@@ -140,6 +140,9 @@ class Window(Adw.ApplicationWindow):
         settings = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Settings")
         settings.connect("clicked", self.open_settings)
         header.pack_end(settings)
+        self.shrink = Gtk.Button(icon_name="view-restore-symbolic", tooltip_text="Show only the small bar", visible=False)
+        self.shrink.connect("clicked", self._shrink)
+        header.pack_end(self.shrink)
         self.clear_button = Gtk.Button(label="Clear", tooltip_text="Forget earlier tasks and empty the log")
         self.clear_button.connect("clicked", self.clear)
         header.pack_start(self.clear_button)
@@ -227,16 +230,35 @@ class Window(Adw.ApplicationWindow):
     def _compact(self, on):
         """While something is shared, the small bar takes the place of this window.
 
-        With the workspace it is not needed. This window is outside of it, where the agent cannot see or touch it.
+        With the workspace the user can choose. This window is outside of it, where the agent cannot see or touch it.
         """
         if on:
-            if self.scope == "workspace":
+            if self.scope == "workspace" and not self.store.settings.only_bar:
                 return
             self.bar.appear()
             self.set_visible(False)
         elif self.bar.get_visible():
             self.bar.set_visible(False)
             self.present()
+
+    def _shrink(self, *_):
+        if self.scope == "workspace":
+            self._prefer_bar(True)
+        self._compact(True)
+
+    def show_full(self):
+        """The button on the bar. On a shared screen the bar stays, because the agent may need the space."""
+        if self.scope == "workspace":
+            self._prefer_bar(False)
+            self._compact(False)
+        elif self.get_visible():
+            self.set_visible(False)
+        else:
+            self.present()
+
+    def _prefer_bar(self, on):
+        self.store.settings.only_bar = on
+        self.store.save()
 
     def _touched(self, seconds):
         self.hold = max(self.hold, monotonic() + seconds) if seconds else 0.0
@@ -246,7 +268,7 @@ class Window(Adw.ApplicationWindow):
         self.refresh()
 
     def _acting(self, on):
-        self.bar.through(on and self.bar.get_visible())
+        self.bar.through(on and self.bar.get_visible() and self.scope != "workspace")
 
     def _guard(self, window):
         """While the agent acts, input that reaches our own windows may be its own. Ignore it and pause.
@@ -281,6 +303,7 @@ class Window(Adw.ApplicationWindow):
         session = self.portal is not None
         self.stop_button.set_sensitive(running or session or self.recorder.live or self.talking is not None)
         self.pause_button.set_visible(running and self.agent is not None)
+        self.shrink.set_visible(self.floating and session)
         self.clear_button.set_sensitive(bool(self.entries) and not (running and self.agent is None))
         self.scope_choice.set_sensitive(not session and not running)
         self.share_button.set_visible(not session and self.view.get_active_name() == "assistant")
@@ -300,7 +323,7 @@ class Window(Adw.ApplicationWindow):
         self.rules.refresh()
         self.conference.changed()
         self.send.set_sensitive(self.access and ready)
-        self.bar.refresh(running, running and not self.waiting)
+        self.bar.refresh(running, (running or self.meeting is not None) and not self.waiting)
 
     def state(self, name, detail=None):
         self.current, self.detail = name, detail
@@ -330,7 +353,7 @@ class Window(Adw.ApplicationWindow):
                       if not self.access else "Nothing is shared. The microphone is off.")
         self.detail_label.set_label(detail)
         self.detail_label.set_tooltip_text(detail)
-        self.bar.show_state(name, detail)
+        self.bar.show_state(name, title, detail)
         if self.current not in ("waiting", "acting"):
             self._show_rows()
         self.pause_button.set_label("Resume" if self.current == "paused" else "Pause")

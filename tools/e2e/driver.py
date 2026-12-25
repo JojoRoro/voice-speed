@@ -63,6 +63,7 @@ def activate(app):
         settings.rules = [Rules(*entry) for entry in plan.get("rules", ())]
     settings.whole_screen = plan["scope"] == "screen"
     settings.mode = plan.get("mode", "supervised")
+    settings.only_bar = plan.get("only_bar", False)
     window.store.save()
     window._settings_changed()
 

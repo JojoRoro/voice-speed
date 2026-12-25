@@ -7,8 +7,10 @@ to do that. The bar's title tells the script when the bar itself needs the keybo
 import cairo
 from gi.repository import GLib, GObject, Gtk, Pango
 
+from conference import Faces
+
 TITLE = "Voice Speed controls"
-WIDTH, TALLEST = 460, 150  # pixels, of the bar and of a message before it scrolls
+WIDTH, WIDER, TALLEST = 460, 540, 150  # pixels, of the bar, in a conference, and of a message before it scrolls
 AFTER = 280  # milliseconds after an action until clicks reach the bar again, see hands.Hands.busy
 STYLE = """
 window.controls { background: none; }
@@ -19,6 +21,11 @@ window.controls > box { background: @window_bg_color; color: @window_fg_color; b
 .orb.hearing, .orb.writing, .talk:checked { background: @error_bg_color; color: @error_fg_color; }
 .pill-chip > button { border-radius: 99px; padding: 3px 10px 3px 5px; }
 .stop, .stop:disabled { background: @error_bg_color; color: @error_fg_color; }
+.face { min-width: 0; min-height: 0; padding: 3px; }
+.face:disabled { opacity: 1; filter: none; }
+.face.blocked avatar { opacity: .55; }
+.face.last avatar { outline: 2px solid @accent_color; outline-offset: 1px; }
+.face .tick { background: @success_bg_color; color: @success_fg_color; border-radius: 99px; padding: 2px; }
 .orb.waiting, .orb.asking, .orb.paused { background: @warning_bg_color; color: @warning_fg_color; }
 """
 COLOURS = {"problem": "warning", "done": "success", "request": "accent"}
@@ -41,11 +48,11 @@ class Bar(Gtk.Window):
         self._step = ""  # the newest action
 
         self.orb = Gtk.Image(pixel_size=18, valign=Gtk.Align.CENTER, css_classes=["orb"])
-        title = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=Pango.EllipsizeMode.END, max_width_chars=1)
+        self.title = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=Pango.EllipsizeMode.END, max_width_chars=1)
         self.detail = Gtk.Label(xalign=0, css_classes=["caption", "dim-label"], ellipsize=Pango.EllipsizeMode.END,
                                 max_width_chars=1)
         words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
-        words.append(title)
+        words.append(self.title)
         words.append(self.detail)
         self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text=window.mic.get_tooltip_text(),
                                     css_classes=["circular", "flat", "talk"])
@@ -54,12 +61,15 @@ class Bar(Gtk.Window):
         self.pause = Gtk.Button(css_classes=["circular", "flat"])
         self.clear = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["circular", "flat"],
                                 tooltip_text=window.clear_button.get_tooltip_text())
-        self.full = Gtk.Button(icon_name="view-list-symbolic", tooltip_text="Show or hide the window with the log",
+        self.skip = Gtk.Button(icon_name="media-skip-forward-symbolic", css_classes=["circular", "flat"], visible=False,
+                               tooltip_text="Stop only this task. The conference goes on")
+        self.skip.connect("clicked", lambda *_: self._stop_job())
+        self.full = Gtk.Button(icon_name="view-list-symbolic", tooltip_text="Show or hide the full window",
                                css_classes=["circular", "flat"])
         self.stop = Gtk.Button(icon_name="media-playback-stop-symbolic", tooltip_text="Stop and end sharing",
                                css_classes=["circular", "stop"])
         top = Gtk.Box(spacing=4)
-        for widget in (self.orb, words, self.mic, self.keyboard, self.pause, self.clear, self.full, self.stop):
+        for widget in (self.orb, words, self.mic, self.keyboard, self.pause, self.skip, self.clear, self.full, self.stop):
             top.append(widget)
         self.orb.set_margin_end(6)
 
@@ -68,23 +78,24 @@ class Bar(Gtk.Window):
                                            max_content_height=TALLEST, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                            margin_start=10, margin_end=10, margin_top=8, margin_bottom=6)
 
+        self.faces = Faces(window.show_full)
         self.entry = Gtk.Entry(hexpand=True, max_length=2000)
         self.send = Gtk.Button(css_classes=["suggested-action"])
         self.line = Gtk.Box(spacing=6, margin_top=6, margin_start=4, margin_end=4, margin_bottom=2)
         self.line.append(self.entry)
         self.line.append(self.send)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=WIDTH)
-        for widget in (Gtk.WindowHandle(child=top), self.scroller, self.line):
-            body.append(widget)
-        self.set_child(body)
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=WIDTH)
+        for widget in (Gtk.WindowHandle(child=top), self.faces, self.scroller, self.line):
+            self.body.append(widget)
+        self.set_child(self.body)
 
         # Everything here mirrors a widget of the main window.
         start = GObject.BindingFlags.SYNC_CREATE
         both = start | GObject.BindingFlags.BIDIRECTIONAL
         for source, name, target, flags in (
-                (window.symbol, "icon-name", self.orb, start), (window.title_label, "label", title, start),
-                (window.mic, "active", self.mic, both), (window.mic, "visible", self.mic, start),
+                (window.symbol, "icon-name", self.orb, start), (window.mic, "active", self.mic, both),
+                (window.mic, "visible", self.mic, start),
                 (window.pause_button, "visible", self.pause, start),
                 (window.stop_button, "sensitive", self.stop, start),
                 (window.clear_button, "sensitive", self.clear, start),
@@ -97,12 +108,12 @@ class Bar(Gtk.Window):
         for mine, theirs in ((self.stop, window.stop_button), (self.pause, window.pause_button),
                              (self.clear, window.clear_button), (self.send, window.send)):
             mine.connect("clicked", lambda _b, button: button.emit("clicked"), theirs)
-        self.full.connect("clicked", lambda *_: window.set_visible(False) if window.get_visible() else window.present())
+        self.full.connect("clicked", lambda *_: window.show_full())
         self.entry.connect("activate", lambda *_: window.entry.emit("activate"))
         window.entry.connect_after("activate", self._sent)
         window.send.connect_after("clicked", self._sent)
         self.keyboard.connect("toggled", self._keyboard)
-        for button in (self.mic, self.keyboard, self.pause, self.clear, self.full, self.stop, self.send):
+        for button in (self.mic, self.keyboard, self.pause, self.skip, self.clear, self.full, self.stop, self.send):
             button.set_focus_on_click(False)
 
         motion = Gtk.EventControllerMotion()
@@ -118,12 +129,28 @@ class Bar(Gtk.Window):
         self.connect("close-request", lambda *_: self.stop.emit("clicked") or True)
 
     def appear(self):
+        self.show_meeting(self.window.meeting)  # sets the width before KDE puts the bar in the middle
         self.set_focus(None)
         self.set_visible(True)
         self.quiet()  # GTK gives the focus to the first widget
         self._solid()  # it can have been hidden in the middle of an action
 
-    def show_state(self, name, detail):
+    def show_meeting(self, meeting):
+        """The people and the queue of a conference, or None without one."""
+        self.body.set_size_request(WIDER if meeting else WIDTH, -1)
+        self.skip.set_visible(bool(meeting and meeting.current))
+        self.faces.show_meeting(meeting)
+
+    def _stop_job(self):
+        if (meeting := self.window.meeting) and meeting.current:
+            meeting.stop_job(meeting.current)
+
+    def show_state(self, name, title, detail):
+        meeting = self.window.meeting
+        if meeting and meeting.current and name in ("thinking", "checking", "acting"):
+            title = meeting.current.goal  # nobody typed it here, so it is not clear otherwise
+        self.title.set_label(title)
+        self.title.set_tooltip_text(title)
         self.orb.set_css_classes(["orb", name])
         if name in ("thinking", "checking") and self._step:
             detail = self._step  # says more than which model is thinking
@@ -132,7 +159,7 @@ class Bar(Gtk.Window):
 
     def refresh(self, running, alone):
         """`alone`: the agent works and needs nothing, so the text field stays away unless it is wanted."""
-        self.clear.set_visible(not running)
+        self.clear.set_visible(not running and not self.window.meeting)
         self.keyboard.set_visible(alone)
         self.line.set_visible(not alone or self.keyboard.get_active() or bool(self.entry.get_text()))
 
@@ -143,11 +170,13 @@ class Bar(Gtk.Window):
             return
         if kind == "request":
             self._step = ""
+            if self.window.meeting:
+                return  # the bar shows the queue
         self.message.set_label(text)
         self.message.set_css_classes([COLOURS[kind]] if kind in COLOURS else [])
         self.scroller.set_visible(bool(text))
         # A scrollbar needs more height than a single line, so it is only there for a long text.
-        tall = self.message.measure(Gtk.Orientation.VERTICAL, WIDTH - 40)[1] > TALLEST
+        tall = self.message.measure(Gtk.Orientation.VERTICAL, self.body.get_size_request()[0] - 40)[1] > TALLEST
         self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC if tall else Gtk.PolicyType.EXTERNAL)
         self.scroller.get_vadjustment().set_value(0)
 
