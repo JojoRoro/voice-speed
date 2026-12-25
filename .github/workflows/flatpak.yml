@@ -32,8 +32,9 @@ jobs:
           sudo apt-get install --yes --no-install-recommends flatpak librsvg2-common
           # Ubuntu 24.04 blocks Flatpak's build sandbox. This machine is discarded after the run.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak install --user --noninteractive --no-related flathub org.gnome.Platform/x86_64/50
+          # For the whole machine, because check-channels.sh uses a Flatpak folder of its own.
+          sudo flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install --noninteractive --no-related flathub org.gnome.Platform/x86_64/50
 
       - run: tools/probe-runtime.sh
       - run: tools/test.sh
