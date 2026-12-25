@@ -667,8 +667,69 @@ class WindowTests(unittest.TestCase):
         self.settings.roles["actor"] = []
         self.window.refresh()
         self.assertFalse(self.window.send.get_sensitive())
+        self.assertFalse(self.window.share_button.get_sensitive())
         self.assertFalse(self.window.submit("Do something"))
+        self.assertFalse(self.window.share())
         self.assertTrue(self.window.setup_button.get_visible())
+
+    def test_share_opens_session_before_any_request(self):
+        window, opened = self.window, []
+
+        async def fake_open(scope):
+            opened.append(scope)
+            window.portal = SimpleNamespace(close=lambda: None)
+            window.eyes = SimpleNamespace(stop=lambda: None)
+            window.hands = SimpleNamespace(stop=lambda: None, busy=False, interrupt=lambda _: None)
+            window.scope = scope
+            return True
+
+        window._open_session = fake_open
+        window.refresh()
+        self.assertTrue(window.share_button.get_visible() and window.share_button.get_sensitive())
+        APP.activate_action("floating")
+
+        async def job():
+            window.share_button.emit("clicked")
+            self.assertFalse(window.share_button.get_sensitive())
+            await asyncio.wait({window.task})
+
+        self.run_(job())
+        self.assertEqual(opened, ["screen"])
+        self.assertIsNotNone(window.portal)
+        self.assertIsNone(window.task)
+        self.assertEqual((window.current, window.detail_label.get_label()),
+                         ("idle", "Still sharing. Press Stop to end it."))
+        self.assertFalse(window.share_button.get_visible())
+        self.assertTrue(window.stop_button.get_sensitive())
+        self.assertEqual((window.bar.get_visible(), window.get_visible()), (True, False))
+        # Stopping ends sharing and brings the Share button back.
+        window.stop("Stopped by you")
+        self.assertIsNone(window.portal)
+        self.assertTrue(window.share_button.get_visible() and window.share_button.get_sensitive())
+
+    def test_share_cancelled_and_error(self):
+        window = self.window
+
+        async def cancel(_scope):
+            return False
+
+        async def fail(_scope):
+            raise main.Problem("Start was cancelled")
+
+        async def run_share(opener):
+            window._open_session = opener
+            window.share_button.emit("clicked")
+            await asyncio.wait({window.task})
+
+        self.run_(run_share(cancel))
+        self.assertEqual(self.logged("session")[-1], "Cancelled. Nothing was shared.")
+        self.assertIsNone(window.portal)
+        self.assertTrue(window.share_button.get_visible() and window.share_button.get_sensitive())
+
+        self.run_(run_share(fail))
+        self.assertEqual(self.logged("problem")[-1], "Start was cancelled")
+        self.assertIsNone(window.portal)
+        self.assertTrue(window.share_button.get_visible() and window.share_button.get_sensitive())
 
 
 if __name__ == "__main__":

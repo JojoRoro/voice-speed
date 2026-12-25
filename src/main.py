@@ -171,9 +171,12 @@ class Window(Adw.ApplicationWindow):
         self.scope_choice.set_tooltip_text("What the agent can see and do")
         self.scope_choice.set_selected(1 if self.store.settings.whole_screen else 0)
         self.scope_choice.connect("notify::selected", self._scope_chosen)
+        self.share_button = Gtk.Button(label="Share", tooltip_text="Share now and set up shortcuts before asking")
+        self.share_button.connect("clicked", self.share)
         self.money = Gtk.Label(xalign=1, hexpand=True, css_classes=["caption", "dim-label", "numeric"])
         options = Gtk.Box(spacing=8)
         options.append(self.scope_choice)
+        options.append(self.share_button)
         options.append(self.money)
         self.entry = Gtk.Entry(hexpand=True, placeholder_text="What should I do?", max_length=2000)
         self.entry.connect("activate", self._submitted)
@@ -256,11 +259,13 @@ class Window(Adw.ApplicationWindow):
         self.pause_button.set_visible(running and self.agent is not None)
         self.clear_button.set_sensitive(bool(self.entries) and not (running and self.agent is None))
         self.scope_choice.set_sensitive(not session and not running)
+        self.share_button.set_visible(not session)
+        self.share_button.set_sensitive(self.access and ready and not session and not running)
         self.setup_button.set_visible(not ready)
         self.empty.set_title("What should I do?" if ready else "Set up a model first")
         self.empty.set_icon_name("input-mouse-symbolic" if ready else "emblem-system-symbolic")
         self.empty.set_description(
-            "Type a request and press Start. Your desktop then asks what to share." if ready else
+            "Press Share to give permissions first, or type a request and press Start." if ready else
             "Choose the AI model that looks at your screen, for example from OpenRouter or LM Studio.")
         self.stack.set_visible_child(self.scroller if self.entries else self.empty)
         self.mic.set_visible(bool(self.store.settings.roles["speech"]))
@@ -430,6 +435,36 @@ class Window(Adw.ApplicationWindow):
         self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()]))
         self.refresh()
         return True
+
+    def share(self, *_):
+        """Ask the desktop for shortcuts and screen sharing before any request is given."""
+        if self.portal or self.task or not self.access or not self.store.settings.roles["actor"]:
+            return False
+        self.turn += 1
+        self.task = spawn(self._prepare_session(SCOPES[self.scope_choice.get_selected()]))
+        self.refresh()
+        return True
+
+    async def _prepare_session(self, scope):
+        """Open sharing and shortcuts on their own, so you can talk or type right away."""
+        try:
+            if not await self._open_session(scope):
+                self.log("session", "Cancelled. Nothing was shared.")
+                return
+            if self.floating:
+                self._compact(True)
+        except Problem as error:
+            self.log("problem", str(error))
+            self.notify_user("Could not share", str(error))
+        except Exception:
+            self.log("problem", "Something went wrong inside the app, so sharing ended.")
+            raise
+        finally:
+            if self.task is asyncio.current_task():
+                self.turn += 1
+                self.task = None
+                self.where = "Still sharing. Press Stop to end it." if self.portal else ""
+                self.state("idle")
 
     async def _work(self, goal, scope):
         """One task from the request to the result. Stopping cancels it at any point."""
