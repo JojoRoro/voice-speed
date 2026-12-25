@@ -12,6 +12,8 @@ install -Dm755 src/main.py "$work/files/bin/voice-speed"
 for file in src/*.py; do
     test "$file" = src/main.py || install -m644 "$file" "$work/files/bin/"
 done
+# The release or commit, so that the app can say what it is.
+printf 'VERSION = "%s"\n' "$(echo "${VERSION:-development}" | tr -cd 'a-zA-Z0-9. -')" > "$work/files/bin/version.py"
 install -Dm644 "assets/$id.desktop" "$work/files/share/applications/$id.desktop"
 install -Dm644 assets/icon.svg "$work/files/share/icons/hicolor/scalable/apps/$id.svg"
 flatpak build-finish --no-inherit-permissions \

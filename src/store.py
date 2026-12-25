@@ -1,7 +1,7 @@
 """Settings on disk and keys in the desktop's secret storage. Keys never touch the file."""
 
 import asyncio
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import json
 import os
 from pathlib import Path
@@ -57,39 +57,68 @@ class Settings:
     voices: str = "near"
     # "origin kind" pairs the user has been told about, kind is screenshots, text or voice.
     disclosed: list = field(default_factory=list)
+    # What only a newer version knows. It is kept, so that switching between releases loses nothing.
+    later: dict = field(default_factory=dict)
+
+
+def _only_known(kind, raw):
+    return kind(**{f.name: raw[f.name] for f in fields(kind) if f.name in raw})
+
+
+def _one_of(value, known, default):
+    """A choice that only a newer version offers becomes the careful default."""
+    if type(value) is not str:
+        raise ValueError("not a choice")
+    return value if value in known else default
 
 
 def _choice(raw):
     if "thinking" in raw:  # saved before there were levels
         raw = {**raw, "reasoning": "default" if raw["thinking"] else "lowest"}
-        del raw["thinking"]
-    choice = Choice(**raw)
-    if choice.reasoning not in reasoning.LABELS:
-        raise ValueError("unknown reasoning level")
+    choice = _only_known(Choice, raw)
+    choice.reasoning = _one_of(choice.reasoning, reasoning.LABELS, "lowest")
     return choice
 
 
 def load(text):
-    """Read saved settings. Anything unexpected raises, so nothing is half applied."""
+    """Read settings that this version, an older or a newer one has saved.
+
+    Both release channels share one file, so nothing here may fail only because another version wrote it. New versions
+    must add names at the top level or new roles, because older ones keep those. Damaged files raise.
+    """
     raw = json.loads(text)
-    result = Settings(**raw)
-    result.providers = [Provider(**p) for p in result.providers]
+    names = {f.name for f in fields(Settings)} - {"later"}
+    later = {name: raw.pop(name) for name in set(raw) - names}
+    for name in ("roles", "remote_backup"):
+        given = raw.get(name, {})
+        if other := {role: value for role, value in given.items() if role not in ROLES}:
+            later[name] = other
+        raw[name] = {**getattr(Settings(), name), **{role: given[role] for role in ROLES if role in given}}
+    result = Settings(**raw, later=later)
+    result.providers = [_only_known(Provider, p) for p in result.providers]
     for provider in result.providers:
         address.parse(provider.url)
     known = {p.id for p in result.providers}
-    if set(result.roles) != set(ROLES) or set(result.remote_backup) != set(ROLES):
-        raise ValueError("unknown roles")
-    result.roles = {role: [_choice(c) for c in choices] for role, choices in result.roles.items()}
-    if any(c.provider not in known for choices in result.roles.values() for c in choices):
-        raise ValueError("model without a provider")
-    if result.mode not in MODES or type(result.whole_screen) is not bool:
+    # Another version may have removed a provider without knowing all the roles that used it.
+    result.roles = {role: [_choice(c) for c in choices if c["provider"] in known]
+                    for role, choices in result.roles.items()}
+    result.mode = _one_of(result.mode, MODES, "supervised")
+    result.voices = _one_of(result.voices, VOICES, "near")
+    if type(result.whole_screen) is not bool:
         raise ValueError("bad control settings")
-    if result.voices not in VOICES:
-        raise ValueError("unknown choice of voices")
     for name, (low, high) in LIMITS.items():
-        if not low <= getattr(result, name) <= high:
-            raise ValueError(f"{name} out of range")
+        if type(getattr(result, name)) not in (int, float):
+            raise ValueError(f"{name} is not a number")
+        setattr(result, name, min(max(getattr(result, name), low), high))
     return result
+
+
+def dump(settings):
+    raw = asdict(settings)
+    later = raw.pop("later")
+    for name in ("roles", "remote_backup"):
+        raw[name] |= later.pop(name, {})
+    return json.dumps({**later, **raw}, indent=1)
 
 
 class Store:
@@ -108,7 +137,7 @@ class Store:
             self.problem = "Saved settings could not be read. Defaults are in use."
 
     def save(self):
-        text = json.dumps(asdict(self.settings), indent=1)
+        text = dump(self.settings)
         load(text)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".new")

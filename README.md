@@ -8,24 +8,35 @@ The model cannot do anything else. The app runs in a Flatpak sandbox without acc
 
 ## Install
 
-You need KDE Plasma on Wayland, Linux 6.12 or newer and an x86_64 computer. Download `voice-speed-x86_64.flatpak` and `start.sh` from the [preview release](https://github.com/JojoRoro/voice-speed/releases/tag/preview), then run these in your download folder:
+You need KDE Plasma on Wayland, Linux 6.12 or newer and an x86_64 computer. Download `voice-speed-x86_64.flatpak`, `start.sh` and `update.sh` from the [latest release](https://github.com/JojoRoro/voice-speed/releases/latest), then run these in your download folder:
 
 ```sh
 flatpak install --user --bundle voice-speed-x86_64.flatpak
 sh start.sh
 ```
 
-Flatpak offers to download the GNOME 50 runtime if you do not have it. Installing the file again after a new build updates the app.
+Flatpak offers to download the GNOME 50 runtime if you do not have it.
 
 Always open the app with [start.sh](tools/start.sh). It leaves out the accessibility access that Flatpak normally adds, and the app refuses to share anything with it. The script also turns the pointer blue until the app closes. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If it ever stays blue, run `start.sh` again and close the app, or run `plasma-apply-cursortheme breeze_cursors`.
 
-On KDE Plasma 6.6 or newer, `start.sh` also gives KDE's window manager a small script until the app closes. It keeps the control bar on top, leaves this app's windows out of shared pictures and returns the keyboard to the window you were using. A sandboxed app cannot do that itself. The script is in `start.sh`, and it changes no other window. After an update, download `start.sh` again too.
+On KDE Plasma 6.6 or newer, `start.sh` also gives KDE's window manager a small script until the app closes. It keeps the control bar on top, leaves this app's windows out of shared pictures and returns the keyboard to the window you were using. A sandboxed app cannot do that itself. The script is in `start.sh`, and it changes no other window.
 
 To remove the app and its data:
 
 ```sh
 flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 ```
+
+## Update
+
+The normal release changes rarely. The [preview](https://github.com/JojoRoro/voice-speed/releases/tag/preview) gets every new feature first and is tested less.
+
+```sh
+sh update.sh            # the normal release
+sh update.sh preview    # the newest features
+```
+
+[update.sh](tools/update.sh) works in both directions, so you can try the preview and go back. Your settings and keys stay. Settings that only the preview knows are kept in the file for the next time. It also replaces `start.sh` and itself. **About this app's access** in the menu shows the version you have.
 
 ## First steps
 
@@ -103,7 +114,7 @@ Keys for providers are kept in KDE Wallet, never in the settings file. If the wa
 
 ## Build and test
 
-[GitHub Actions](.github/workflows/flatpak.yml) tests and builds every push to `main`, checks the permissions and replaces the preview release. To do the same yourself, with Flatpak and the GNOME 50 runtime installed:
+[GitHub Actions](.github/workflows/flatpak.yml) tests and builds every push to `main`, checks the permissions and replaces the preview. A pushed tag such as `v0.2.0` publishes that build as the normal release. Every build is also installed over the latest normal release and back again, to check that the settings survive. To do the same yourself, with Flatpak and the GNOME 50 runtime installed:
 
 ```sh
 tools/test.sh         # rules, requests, input and portal logic with stand-ins

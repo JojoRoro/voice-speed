@@ -32,6 +32,7 @@ from portal import Portal
 from reasoning import LABELS
 from store import VOICES, Store, Vault
 from tasks import spawn
+from version import VERSION
 from voice import Recorder
 
 STATES = {
@@ -1009,7 +1010,7 @@ class Window(Adw.ApplicationWindow):
     def log_text(self):
         """The whole log, with the time of every entry and how long after the one before it came."""
         lines = [f"{when}  +{passed:.3f}  {MARKS[kind]}: {text}" for when, passed, kind, text in self.entries]
-        return "\n".join([f"Voice Speed, {datetime.now():%Y-%m-%d}. The second column is the seconds since the line above.",
+        return "\n".join([f"Voice Speed {VERSION}, {datetime.now():%Y-%m-%d}. The second column is the seconds since the line above.",
                           "", *lines, ""])
 
     def _save_log(self, *_):
@@ -1029,7 +1030,7 @@ class Window(Adw.ApplicationWindow):
     def _show_access(self, *_):
         dialog = Adw.AlertDialog(
             heading="About this app’s access",
-            body=f"{self.details}\n\nThe network reaches the providers you set up. Sound is for the microphone, "
+            body=f"Version: {VERSION}\n{self.details}\n\nThe network reaches the providers you set up. Sound is for the microphone, "
                  "only while you talk or leave it on. Your screen, mouse and keyboard are only available while you share them, and you "
                  "are asked every time.\n\nCheck from outside the app with\n"
                  f"flatpak info --show-permissions {APP_ID}")

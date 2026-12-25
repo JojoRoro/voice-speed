@@ -495,7 +495,7 @@ class WindowTests(unittest.TestCase):
         while monotonic() - before < .03:
             pass
         window.client.report("actor", "sent 412 kB to Home, eyes.")
-        self.assertRegex(window.log_text(), r"^Voice Speed, \d{4}-\d\d-\d\d\. .*\n\n"
+        self.assertRegex(window.log_text(), r"^Voice Speed development, \d{4}-\d\d-\d\d\. .*\n\n"
                          r"\d\d:\d\d:\d\d\.\d{3}  \+0\.000  You: Open the menu\n"
                          r"\d\d:\d\d:\d\d\.\d{3}  \+0\.0[3-9]\d  Timing: Main model: sent 412 kB to Home, eyes\.\n$")
 

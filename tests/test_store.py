@@ -80,19 +80,60 @@ class StoreTests(unittest.TestCase):
         self.store.save()
         with open(self.path, encoding="utf-8") as file:
             good = json.load(file)
-        for text in ("", "[]", "{", json.dumps({**good, "mode": "never ask"}), json.dumps({**good, "voices": "some"}), json.dumps({**good, "whole_screen": 1}),
-                     json.dumps({**good, "max_steps": 0}), json.dumps({**good, "max_steps": "9"}), json.dumps({**good, "new": 1}),
-                     json.dumps({**good, "roles": {}}), json.dumps({**good, "providers": [{"name": "a", "url": "x", "id": "1"}]}),
-                     json.dumps({**good, "roles": {**good["roles"], "actor": [{"provider": "gone", "model": "a"}]}}),
+        for text in ("", "[]", "{", json.dumps({**good, "mode": 1}), json.dumps({**good, "voices": None}), json.dumps({**good, "whole_screen": 1}),
+                     json.dumps({**good, "max_steps": "9"}), json.dumps({**good, "max_usd": True}),
+                     json.dumps({**good, "roles": []}), json.dumps({**good, "providers": [{"name": "a", "url": "x", "id": "1"}]}),
                      *(json.dumps({**good, "providers": [{"name": "a", "url": "https://example.org", "id": "1"}], "roles": {
                          **good["roles"], "actor": [{"provider": "1", "model": "a", "reasoning": level}]}})
-                       for level in ("some", None, [], True))):
+                       for level in (None, [], True))):
             with self.subTest(text=text[:60]):
                 with open(self.path, "w", encoding="utf-8") as file:
                     file.write(text)
                 store = Store(self.path, self.vault)
                 self.assertTrue(store.problem)
                 self.assertEqual(store.settings.mode, "supervised")
+
+    def test_files_from_a_newer_version(self):
+        """Both release channels use the same file, so going back must neither fail nor lose anything."""
+        provider = Provider("Home", "http://localhost:1234/v1")
+        self.store.settings.providers.append(provider)
+        self.store.settings.roles["actor"] = [Choice(provider.id, "seer")]
+        self.store.save()
+        with open(self.path, encoding="utf-8") as file:
+            newer = json.load(file)
+        choice = {"provider": provider.id, "model": "ear", "reasoning": "lowest"}
+        newer |= {"mode": "telepathy", "voices": "whisper", "pointer_speed": 99999, "rules": [{"name": "a", "on": True}]}
+        newer["roles"] |= {"future": [choice], "judge": [{**choice, "reasoning": "extreme", "more": 1}],
+                           "planner": [{**choice, "provider": "gone"}]}
+        newer["remote_backup"]["future"] = True
+        newer["providers"][0]["more"] = 1
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump(newer, file)
+        store = Store(self.path, self.vault)
+        self.assertIsNone(store.problem)
+        settings = store.settings
+        self.assertEqual((settings.mode, settings.voices, settings.pointer_speed), ("supervised", "near", 5000))
+        self.assertEqual(settings.roles, {"actor": [Choice(provider.id, "seer")], "judge": [Choice(provider.id, "ear")],
+                                          "planner": [], "speech": []})
+        settings.max_steps = 9
+        store.save()
+        with open(self.path, encoding="utf-8") as file:
+            saved = json.load(file)
+        self.assertEqual((saved["max_steps"], saved["rules"]), (9, newer["rules"]))
+        self.assertEqual((saved["roles"]["future"], saved["remote_backup"]["future"]), ([choice], True))
+        store.save()  # again, because saving must not use anything up
+        self.assertEqual(Store(self.path, self.vault).settings, settings)
+
+    def test_files_from_an_older_version(self):
+        self.store.save()
+        with open(self.path, encoding="utf-8") as file:
+            old = json.load(file)
+        del old["voices"], old["roles"]["speech"], old["remote_backup"]["speech"]
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump(old, file)
+        store = Store(self.path, self.vault)
+        self.assertIsNone(store.problem)
+        self.assertEqual(store.settings, self.store.settings)
 
     def test_files_from_before_the_reasoning_levels(self):
         provider = Provider("Home", "http://localhost:1234/v1")

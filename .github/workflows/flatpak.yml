@@ -1,9 +1,12 @@
-# Tests and builds the x86_64 Flatpak. A run on main also replaces the "preview" download.
+# Tests and builds the x86_64 Flatpak. There are two release channels:
+#   preview  a run on main replaces this pre-release
+#   normal   a tag such as v0.2.0 publishes that build as the latest release
 name: Flatpak
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -35,6 +38,8 @@ jobs:
       - run: tools/probe-runtime.sh
       - run: tools/test.sh
       - run: tools/build.sh
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('preview {0}', github.sha) }}
 
       - name: Install the bundle and check its permissions
         run: |
@@ -44,13 +49,25 @@ jobs:
           python3 -B tools/check_permissions.py "$id.json" .build/installed-metadata
           cat .build/installed-metadata
 
+      - name: Switch to the latest normal release and back
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download --pattern voice-speed-x86_64.flatpak --output .build/normal.flatpak; then
+            tools/check-channels.sh .build/normal.flatpak .build/voice-speed.flatpak
+          elif [ "$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq 'map(select(.prerelease | not)) | length')" != 0 ]; then
+            exit 1
+          else
+            echo "::notice::There is no normal release yet."
+          fi
+
       - name: Collect the download
         run: |
           mkdir dist
           cp .build/voice-speed.flatpak dist/voice-speed-x86_64.flatpak
-          cp tools/start.sh dist/
+          cp tools/start.sh tools/update.sh dist/
           cd dist
-          sha256sum voice-speed-x86_64.flatpak start.sh > SHA256SUMS
+          sha256sum voice-speed-x86_64.flatpak start.sh update.sh > SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -58,7 +75,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
+  preview:
     if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
@@ -79,12 +96,14 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name voice-speed-x86_64 --dir dist
           (cd dist && sha256sum --check SHA256SUMS)
           cat > notes.md <<NOTES
-          Early test build for KDE Plasma on Wayland, x86_64 only. You need an AI model from a provider such as OpenRouter, or a local one. Start with [First steps](https://github.com/JojoRoro/voice-speed#first-steps).
+          The newest features, for KDE Plasma on Wayland, x86_64 only. The [latest normal release](https://github.com/JojoRoro/voice-speed/releases/latest) is tested more. You can switch between both at any time and keep your settings. You need an AI model from a provider such as OpenRouter, or a local one. Start with [First steps](https://github.com/JojoRoro/voice-speed#first-steps).
 
           Built from $GITHUB_SHA. Each push to main replaces these files.
 
               flatpak install --user --bundle voice-speed-x86_64.flatpak
               sh start.sh
+
+          To update later, run \`sh update.sh preview\`. To go back to the normal release, run \`sh update.sh\`.
 
           While the app is open, start.sh turns your desktop's pointer blue. It restores your theme on close.
           NOTES
@@ -95,3 +114,31 @@ jobs:
           else
             gh release create preview dist/* --prerelease --target "$GITHUB_SHA" --title "Preview build" --notes-file notes.md
           fi
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # download the build above
+      contents: write # create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish the normal release
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name voice-speed-x86_64 --dir dist
+          (cd dist && sha256sum --check SHA256SUMS)
+          cat > notes.md <<NOTES
+          For KDE Plasma on Wayland, x86_64 only. You need an AI model from a provider such as OpenRouter, or a local one. Start with [First steps](https://github.com/JojoRoro/voice-speed/blob/$GITHUB_REF_NAME/README.md#first-steps).
+
+              flatpak install --user --bundle voice-speed-x86_64.flatpak
+              sh start.sh
+
+          To update later, run \`sh update.sh\`. To try the newest features, run \`sh update.sh preview\`. Settings and keys stay when you switch.
+
+          While the app is open, start.sh turns your desktop's pointer blue. It restores your theme on close.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "Voice Speed ${GITHUB_REF_NAME#v}" --notes-file notes.md
