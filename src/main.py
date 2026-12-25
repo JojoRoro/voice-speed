@@ -60,8 +60,8 @@ MARKS = {"request": "You", "action": "Action", "decision": "Decision", "result":
 ROLES = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech",
          "listener": "Listener", "speakers": "Speech"}
 SCOPES = ("window", "screen", "workspace")
-NO_WORKSPACE = ("The workspace is a second desktop in a window, just for the agent. start.sh has to open it, so close the "
-                "app and open it with the start.sh of the same release. It needs KDE Plasma.")
+NO_WORKSPACE = ("The workspace is a second desktop in a window, just for the agent. It needs KDE Plasma and the entry in the "
+                "application menu that update.sh makes, so close the app, run update.sh once and open the app from the menu.")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
 TALKING = "You started to talk."
 TYPING = "You started to type."
@@ -786,7 +786,7 @@ class Window(Adw.ApplicationWindow):
                  "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
                  "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
         if not self.floating and scope != "workspace":
-            self.log("session", "Open the app with the newest start.sh to get a small bar that stays on top instead "
+            self.log("session", "Open the app from the application menu to get a small bar that stays on top instead "
                                 "of this window. It needs KDE Plasma 6.6.")
         return True
 

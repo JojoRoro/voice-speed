@@ -11,7 +11,7 @@ for directory in src tests tools; do
     mkdir "$work/files/$directory"
     install -m644 "$directory"/*.py "$work/files/$directory/"
 done
-install -m644 tools/start.sh "$work/files/tools/"
+install -m644 tools/start.sh tools/update.sh "$work/files/tools/"
 [ $# -gt 0 ] || set -- $(cd tests && ls test_*.py | grep -v test_window | sed 's/^test_//; s/\.py$//')
 for name in "$@"; do
     (

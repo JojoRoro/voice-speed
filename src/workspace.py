@@ -35,8 +35,8 @@ class Workspace:
     async def enter(self):
         """Open it if necessary. Returns a connection to its portal. Raises RuntimeError with a message for the user."""
         if not self.offered:
-            raise RuntimeError("The workspace needs the newest start.sh and KDE Plasma. Close the app and open it with "
-                               "start.sh from the same release.")
+            raise RuntimeError("The workspace needs KDE Plasma. Close the app, run update.sh once, and open the app "
+                               "from the application menu.")
         failed = self.folder / "failed"
         failed.unlink(missing_ok=True)
         (self.folder / "want").touch()
@@ -50,7 +50,7 @@ class Workspace:
                     pass  # the socket is there a moment before somebody answers
             await asyncio.sleep(.2)
         self.leave()
-        raise RuntimeError("The workspace did not open. The terminal with start.sh may say why.")
+        raise RuntimeError("The workspace did not open. The file log in $XDG_RUNTIME_DIR/voice-speed may say why.")
 
     async def _connect(self):
         done = asyncio.get_running_loop().create_future()

@@ -13,7 +13,7 @@ STAND_INS = {
     "plasma-apply-cursortheme": 'if [ "$1" = --list-themes ]; then echo " * Theme [$THEME]"; '
                                 'else echo "$1" >> "$LOG"; test "$1" != "$BROKEN"; fi',
     "kreadconfig6": 'echo "$NOW"',
-    "gdbus": 'case "$*" in *isScriptLoaded*) echo "($LOADED,)";; *loadScript*) echo "(7,)"; '
+    "gdbus": 'case "$*" in *NameHasOwner*) echo "($OPEN,)"; exit;; esac; case "$*" in *isScriptLoaded*) echo "($LOADED,)";; *loadScript*) echo "(7,)"; '
              'for a; do case $a in */voice-speed-bar.*) cp "$a" "$LOG.js"; esac; done;; esac; '
              'case "$*" in *isScriptLoaded*) ;; *) shift 5; echo "$1" "$3" >> "$LOG.kwin";; esac',
     "flatpak": 'echo "$*" >> "$LOG"; sleep "$APP_SECONDS"; exit "$APP_EXIT"',
@@ -32,20 +32,21 @@ class StartTests(unittest.TestCase):
             command.write_text(f"#!/bin/sh\n{body}\n")
             command.chmod(0o755)
 
-    def launch(self, **settings):
+    def launch(self, *arguments, script=SCRIPT, **settings):
         self.log = self.root / "log"
-        self.log.write_text("")
+        if "LOG" not in settings:
+            self.log.write_text("")
         self.kwin = self.root / "log.kwin"
         self.kwin.write_text("")
         defaults = {"THEME": "Oxygen_Blue", "NOW": "My_Theme", "BROKEN": "", "APP_EXIT": "0", "APP_SECONDS": "0",
-                    "LOADED": "false", "XDG_RUNTIME_DIR": str(self.root)}
-        return subprocess.Popen(["sh", str(SCRIPT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    "LOADED": "false", "OPEN": "false", "XDG_RUNTIME_DIR": str(self.root)}
+        return subprocess.Popen(["sh", str(script), *arguments], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 start_new_session=True, env={
             "PATH": f"{self.root}:{os.environ['PATH']}", "HOME": str(self.root), "LOG": str(self.log),
             "XDG_STATE_HOME": str(self.root / "state"), **defaults, **settings})
 
-    def start(self, **settings):
-        code = self.launch(**settings).wait(timeout=10)
+    def start(self, *arguments, **settings):
+        code = self.launch(*arguments, **settings).wait(timeout=10)
         return code, self.log.read_text().splitlines()
 
     def save(self, theme):
@@ -143,6 +144,46 @@ class StartTests(unittest.TestCase):
         self.assertTrue(line.startswith(f"{self.root}/.local/share/voice-speed-workspace "))
         self.assertIn(f"--wayland-display {self.root}/wayland-7", line)
         self.assertIn("--width 900 --height 600", line)
+
+    def test_the_first_run_adds_the_app_to_the_menu(self):
+        downloads = self.root / "My downloads"
+        downloads.mkdir()
+        for name in ("start.sh", "update.sh"):
+            (downloads / name).write_text((SCRIPT.parent / name).read_text())
+        exported = self.root / ".local/share/flatpak/exports/bin/io.github.JojoRoro.VoiceSpeed"
+        exported.parent.mkdir(parents=True)
+        exported.touch()
+        self.assertEqual(self.start(script=downloads / "start.sh")[0], 0)
+        folder = self.root / ".local/share/voice-speed"
+        entry = self.root / ".local/share/applications/io.github.JojoRoro.VoiceSpeed.desktop"
+        lines = entry.read_text().splitlines()
+        self.assertIn(f'Exec=sh "{folder}/start.sh"', lines)
+        self.assertIn(f"TryExec={exported}", lines)
+        self.assertNotIn("NoDisplay=true", lines)
+        self.assertEqual({path.name for path in folder.iterdir()}, {"start.sh", "update.sh"})
+        # The entry opens the app, and opening it from anywhere does not touch the installed copy again.
+        self.assertEqual(self.start(script=folder / "start.sh"), (0, ["Oxygen_Blue", APP, "My_Theme"]))
+        (downloads / "start.sh").write_text(SCRIPT.read_text() + "# another version\n")
+        self.start(script=downloads / "start.sh")
+        self.assertEqual((folder / "start.sh").read_text(), SCRIPT.read_text())
+        # An update does, without opening the app.
+        self.assertEqual(self.start("--install", script=downloads / "start.sh"), (0, []))
+        self.assertIn("another version", (folder / "start.sh").read_text())
+        self.assertEqual(self.start("--install", script=folder / "start.sh"), (0, []))
+        self.assertIn("another version", (folder / "start.sh").read_text())
+
+    def test_opening_it_twice(self):
+        first = self.launch(APP_SECONDS="1.5")
+        deadline = time.monotonic() + 5
+        while APP not in self.log.read_text() and time.monotonic() < deadline:
+            time.sleep(.02)
+        log = self.root / "second"
+        second = self.launch(OPEN="true", LOG=str(log))
+        self.assertEqual(second.wait(timeout=5), 0)
+        self.assertEqual(log.read_text().splitlines(), [APP])  # leaves the pointer and the bar of the first one alone
+        third = self.launch(LOG=str(log))  # the first one is closing, so this one waits and then does everything itself
+        self.assertEqual((first.wait(timeout=5), third.wait(timeout=5)), (0, 0))
+        self.assertEqual(log.read_text().splitlines(), [APP, "Oxygen_Blue", APP, "My_Theme"])
 
     def test_missing_theme_still_opens(self):
         self.assertEqual(self.start(THEME="Other"), (0, [APP]))

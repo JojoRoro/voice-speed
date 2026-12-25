@@ -5,6 +5,6 @@ Comment=An agent that uses your desktop for you
 Exec=voice-speed
 Icon=io.github.JojoRoro.VoiceSpeed
 Categories=Utility;
-# Only gives notifications and dialogs a name and icon. start.sh opens the app without
-# accessibility access, which a menu entry cannot do.
+# start.sh puts a visible entry with the same name into the menu. This one would open the app with
+# accessibility access and without everything that start.sh does.
 NoDisplay=true

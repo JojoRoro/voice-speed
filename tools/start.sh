@@ -1,6 +1,7 @@
 #!/bin/sh
-# Owner-run. Opens the installed app and does three things that the sandboxed app
-# cannot do itself. All of them end when the app closes.
+# Owner-run, from the application menu or by hand. Opens the installed app and does
+# three things that the sandboxed app cannot do itself. All of them end when the app closes. The first run adds the app
+# to the menu.
 #   - The pointer turns blue. A desktop has one pointer, so yours turns blue too.
 #     To reset it by hand: plasma-apply-cursortheme breeze_cursors
 #   - The small control bar stays on top and out of the shared picture, and does not
@@ -11,6 +12,8 @@
 #     signed in. They still run as you. WORKSPACE_SIZE=1600x900 changes its size.
 set -eu
 app=io.github.JojoRoro.VoiceSpeed
+here=$(cd "$(dirname "$0")" && pwd)
+self=$here/$(basename "$0")
 
 # The part that runs inside the workspace, as its session.
 if [ "${1:-}" = --inside-workspace ]; then
@@ -35,6 +38,54 @@ if [ "${1:-}" = --inside-workspace ]; then
         "--call=$portal.Desktop=$portal.Request.*@$desktop/*" \
         "--broadcast=$portal.Desktop=*@$desktop/*"
 fi
+
+# Puts the app into the application menu, with a copy of this script that the entry opens.
+# It takes the place of the entry inside the Flatpak, which is hidden because it cannot run a script.
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+entry=$data/applications/$app.desktop
+
+add_to_menu() {
+    folder=$data/voice-speed
+    mkdir -p "$folder" "$data/applications"
+    if [ "$here" != "$folder" ]; then
+        for file in start.sh update.sh; do
+            [ -e "$here/$file" ] || continue
+            cp "$here/$file" "$folder/$file.new"
+            mv "$folder/$file.new" "$folder/$file" # in one step, because it can be running
+        done
+    fi
+    {
+        printf '[Desktop Entry]\nType=Application\nName=Voice Speed\nComment=An agent that uses your desktop for you\n'
+        printf 'Exec=sh "%s/start.sh"\nIcon=%s\nCategories=Utility;\nStartupNotify=true\nStartupWMClass=%s\n' "$folder" "$app" "$app"
+        # The entry disappears when the app is uninstalled.
+        for exports in "${FLATPAK_USER_DIR:-$data/flatpak}" /var/lib/flatpak; do
+            [ -e "$exports/exports/bin/$app" ] || continue
+            echo "TryExec=$exports/exports/bin/$app"
+            break
+        done
+    } > "$entry.new"
+    mv "$entry.new" "$entry"
+    kbuildsycoca6 > /dev/null 2>&1 || true # KDE finds it by itself too, but later
+    echo "Voice Speed is now in your application menu."
+}
+if [ "${1:-}" = --install ]; then # update.sh does this
+    add_to_menu
+    exit
+fi
+[ -e "$entry" ] || add_to_menu || echo "Could not add Voice Speed to the application menu."
+
+# When it is already open, this only brings its window to the front. While it opens or closes, this waits for a moment.
+exec 9> "${XDG_RUNTIME_DIR:-/tmp}/voice-speed.lock"
+tries=50
+while command -v flock > /dev/null && [ "$tries" -gt 0 ] && ! flock -n 9; do
+    case $(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+        --method org.freedesktop.DBus.NameHasOwner "$app" 2> /dev/null) in
+    "(true,)") exec flatpak run --no-a11y-bus "$app" 9>&- ;;
+    esac
+    sleep .2
+    tries=$((tries - 1))
+done
+
 blue=Oxygen_Blue
 state=${XDG_STATE_HOME:-$HOME/.local/state}
 saved=$state/voice-speed-cursor # outlives a crash, so the next run still restores
@@ -55,7 +106,6 @@ kwin() { # OBJECT METHOD [ARGUMENT...]
 # The only folder that Flatpak shares between the app and the outside. See src/workspace.py.
 runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 shared=$runtime/app/$app
-self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 workspace() { # opens it and waits until it is closed
     export ROOM="$runtime/voice-speed" DESK="$shared/desk"
@@ -241,11 +291,11 @@ if command -v kwin_wayland > /dev/null && command -v xdg-dbus-proxy > /dev/null 
     mkdir -p -m 700 "$runtime/app" "$shared"
     if ! [ -e "$shared/launcher" ] || ! kill -0 "$(cat "$shared/launcher")" 2> /dev/null; then # no other copy does it
         rm -f "$shared/want" "$shared/desk" "$shared/failed"
-        attend &
+        attend 9>&- &
         attendant=$!
         echo "$attendant" > "$shared/launcher"
     fi
 else
     echo "Some parts of KDE Plasma are missing, so there is no workspace."
 fi
-flatpak run --no-a11y-bus "$app"
+flatpak run --no-a11y-bus "$app" 9>&-
