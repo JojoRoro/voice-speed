@@ -21,7 +21,9 @@ SOUND = f"audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate={RATE},ch
 # Hum below any voice would hide the pitch.
 CLEAN = f"audioconvert ! audiocheblimit mode=high-pass cutoff=100 poles=4 ! {SOUND}"
 # What the speakers play also reaches the microphone. This takes it out again, so that a video is not heard as the user.
-ECHO = ("webrtcdsp probe=speakers echo-cancel=true echo-suppression-level=high noise-suppression=false "
+# It must know what was played first, so the microphone waits 0.1 s. Otherwise a late piece now and then stays in.
+ECHO = ("queue min-threshold-time=100000000 max-size-time=0 max-size-bytes=0 max-size-buffers=0 ! "
+        "webrtcdsp probe=speakers echo-cancel=true echo-suppression-level=high noise-suppression=false "
         "gain-control=false limiter=false high-pass-filter=false")
 
 
@@ -50,14 +52,15 @@ class Recorder:
         """
         self._calls = begins, ends, lost
         self._echo = self._speakers is not None
+        self._checks = 4 if self._echo else 0
         self._listen()
 
     def _listen(self):
         plain = f"{self._source} ! {CLEAN}"
         if self._echo:
             try:
-                self._open(f"{self._speakers} ! {SOUND} ! webrtcechoprobe name=speakers ! fakesink sync=false async=false "
-                           f"{plain} ! {ECHO}")
+                self._open(f"{self._speakers} ! {SOUND} ! webrtcechoprobe name=speakers ! "
+                           f"fakesink name=played sync=false async=false {plain} ! {ECHO}")
             except RuntimeError:
                 self._echo = False
         if not self._echo:
@@ -85,8 +88,27 @@ class Recorder:
             sound += buffer.extract_dup(0, buffer.get_size())
         return bytes(sound)
 
+    def _out_of_step(self):
+        """GStreamer rarely starts a stream with a time that is more than a year off. The echo would then stay in."""
+        samples = [sink.get_property("last-sample") for sink in (self._sink, self._pipeline.get_by_name("played"))]
+        if not all(samples):
+            return False  # too early to tell
+        self._checks -= 1
+        here, played = (sample.get_buffer().pts for sample in samples)
+        if abs(here - played) > Gst.SECOND:
+            return True
+        self._checks = 0
+        return False
+
     def _poll(self):
         begins, ends, lost = self._calls
+        if self._echo and self._checks and self._out_of_step():
+            self.cancel()
+            try:
+                self._listen()
+            except RuntimeError as error:
+                lost(str(error))
+            return False
         timer = self._timer
         for news in self._ears.feed(self._take()):
             if news is True:

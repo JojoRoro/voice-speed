@@ -129,6 +129,25 @@ class RecorderTests(unittest.TestCase):
         self.assertTrue(recorder.live)
         recorder.cancel()
 
+    def test_streams_that_are_out_of_step_are_opened_again(self):
+        """GStreamer sometimes counts from the 2**32nd piece of 10 ms. The echo would then stay in."""
+        year, right = "num-buffers=200 timestamp-offset=42949672960000000", "is-live=true"
+        for odd, opens in ((1, 2), (99, 5)):  # it goes on after a few attempts
+            recorder = voice.Recorder("audiotestsrc is-live=true wave=silence", f"audiotestsrc wave=silence {year}")
+            opened, real = [], recorder._open
+
+            def reopen(description):
+                opened.append(description)
+                real(description if len(opened) <= odd else description.replace(year, right))
+            recorder._open = reopen
+            recorder.listen(self.fail, self.fail, self.fail)
+            end = time.monotonic() + 2.5
+            while time.monotonic() < end:
+                GLib.MainContext.default().iteration(False)
+                time.sleep(.005)
+            self.assertEqual((len(opened), recorder.live), (opens, True))
+            recorder.cancel()
+
     def test_no_microphone(self):
         recorder = voice.Recorder("filesrc location=/nonexistent ! wavparse")
         with self.assertRaises(RuntimeError):
