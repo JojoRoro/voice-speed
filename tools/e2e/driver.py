@@ -33,7 +33,7 @@ def activate(app):
         settings.roles["actor"] = [Choice(server.id, "fake-vision")]
         if plan.get("judge"):
             settings.roles["judge"] = [Choice(server.id, "fake-judge")]
-        if plan.get("talk"):
+        if plan.get("talk") or plan.get("ears"):
             settings.roles["speech"] = [Choice(server.id, "fake-ears")]
     settings.whole_screen = plan["scope"] == "screen"
     settings.mode = plan.get("mode", "supervised")
@@ -47,9 +47,9 @@ def activate(app):
     window._confirm = confirm
     record = window.log
 
-    def log(kind, text):
+    def log(kind, text, tell=False):
         print("LOG", kind, "|", text, flush=True)
-        record(kind, text)
+        record(kind, text, tell)
 
     window.log = log
     window.scope_choice.set_selected(1 if plan["scope"] == "screen" else 0)
@@ -79,7 +79,7 @@ def activate(app):
             print("STATE", window.current, window.detail_label.get_label(), "|", window.money.get_label(), flush=True)
             GLib.timeout_add(int(plan.get("linger", 0) * 1000) or 1, app.quit)
             return False
-        if window.waiting:
+        if window.waiting and not plan.get("by_hand"):
             print("QUESTION", window.current, flush=True)
             window.waiting.set_result("")
         return True

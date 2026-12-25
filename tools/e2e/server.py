@@ -1,13 +1,15 @@
 """A fake model server for tests. It finds coloured targets in the picture it receives, like a real model would.
 
 Usage: server.py PORT_FILE SCRIPT_JSON LOG. The script is a list of actions for the main model. A "find" colour
-in an action is replaced by the position of that colour. A string is sent as it is. Judge and planner replies are fixed.
+in an action is replaced by the position of that colour, in the closer view if the action has that "view". "delay" is
+in seconds. A string is sent as it is. Judge and planner replies are fixed.
 """
 
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import sys
+import time
 
 import gi
 
@@ -72,8 +74,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             action = script.pop(0) if script else {"action": "done", "text": "Script finished"}
             colour = action.pop("find", None) if isinstance(action, dict) else None
+            time.sleep(action.pop("delay", 0) if isinstance(action, dict) else 0)
             if colour:
-                found = locate(pictures[0], colour)
+                found = locate(pictures[action.get("view") == "closer"], colour)
                 print("found", colour, found, file=log)
                 if found:
                     action["x"], action["y"] = found[:2]

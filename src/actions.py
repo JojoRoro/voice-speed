@@ -3,28 +3,30 @@
 Everything here is plain code without a desktop. A model can add an approval but never remove one.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import re
 
 POINT = {"x", "y"}
-# kind: (required fields, optional fields). "note" and "risk" are allowed everywhere.
+# kind: (required fields, optional fields). "risk" and WORDS are allowed everywhere.
 FIELDS = {
-    "move": (POINT | {"target"}, set()),
-    "click": (POINT | {"target"}, set()),
-    "double_click": (POINT | {"target"}, set()),
-    "right_click": (POINT | {"target"}, set()),
-    "drag": (POINT | {"to_x", "to_y", "target"}, set()),
-    "scroll": (POINT | {"direction"}, {"amount"}),
-    "type": ({"text"}, POINT | {"target", "enter"}),
+    "move": (POINT | {"target"}, {"view"}),
+    "click": (POINT | {"target"}, {"view"}),
+    "double_click": (POINT | {"target"}, {"view"}),
+    "right_click": (POINT | {"target"}, {"view"}),
+    "drag": (POINT | {"to_x", "to_y", "target"}, {"view"}),
+    "scroll": (POINT | {"direction"}, {"amount", "view"}),
+    "type": ({"text"}, POINT | {"target", "enter", "view"}),
     "key": ({"keys"}, set()),
     "wait": ({"seconds"}, set()),
     "look": (set(), set()),
-    "zoom": (POINT, set()),
+    "zoom": (POINT, {"view"}),
     "say": ({"text"}, set()),
     "ask": ({"text"}, set()),
     "done": ({"text"}, set()),
 }
+WORDS = ("note", "target", "reason", "thought", "description")  # these only say something about an action
+VIEWS = ("full", "closer")  # the picture that x and y belong to
 INPUT = {"move", "click", "double_click", "right_click", "drag", "scroll", "type", "key"}
 DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (1, -1), "right": (1, 1)}
 RISKS = {
@@ -59,7 +61,7 @@ class Action:
 
     def __getattr__(self, name):
         if name in ("x", "y", "to_x", "to_y", "text", "keys", "target", "enter", "direction",
-                    "amount", "seconds"):
+                    "amount", "seconds", "view"):
             return self.args.get(name)
         raise AttributeError(name)
 
@@ -72,9 +74,13 @@ class Action:
 
 
 def one_object(text):
-    """Read the only JSON object in a reply. Many models put it in a ```json fence or add a sentence before or after it.
+    return _read(text)[0]
 
-    Nothing is guessed: a second object, a damaged one, or text on both sides makes the reply unusable.
+
+def _read(text):
+    """The only JSON object in a reply, and the words around it.
+
+    Many models put it in a ```json fence or add a sentence before or after it. Nothing is guessed: a second object, a damaged one, or text on both sides makes the reply unusable.
     """
     text = text.strip()
     if len(text) > 8000:
@@ -100,9 +106,10 @@ def one_object(text):
     before, after = text[:start.start()], text[end:]
     if OBJECT.search(after):
         raise Rejected("The reply has more than one JSON object.")
-    if re.sub(r"```(json)?\s*$", "", before).strip() and re.sub(r"^\s*```", "", after).strip():
+    before, after = re.sub(r"```(json)?\s*$", "", before).strip(), re.sub(r"^\s*```", "", after).strip()
+    if before and after:
         raise Rejected("The reply has text on both sides of the JSON object.")
-    return value
+    return value, before or after
 
 
 def plain_answer(text):
@@ -114,17 +121,23 @@ def plain_answer(text):
 
 
 def parse(text):
-    raw = one_object(text)
+    raw, around = _read(text)
     kind = raw.pop("action", None)
     if not isinstance(kind, str) or kind not in FIELDS:
         raise Rejected("Unknown action.")
     required, optional = FIELDS[kind]
     # Saying nothing about the risk is fine for moving and scrolling, and counts as unsure for the rest.
-    risk, note = raw.pop("risk", "none" if kind in ("move", "scroll") else "unsure"), raw.pop("note", "")
+    risk = raw.pop("risk", "none" if kind in ("move", "scroll") else "unsure")
     if not isinstance(risk, str) or risk not in RISKS:
         raise Rejected("Unknown risk.")
-    if not isinstance(note, str) or len(note) > 400:
-        raise Rejected("The note must be a short text.")
+    said = [raw.pop(name) for name in WORDS if name in raw and name not in required | optional]
+    if not all(isinstance(words, str) for words in said):
+        raise Rejected("The note must be a text.")
+    if "target" in required and "target" not in raw:  # what it said instead is just as telling
+        words = " ".join("".join(c if c.isprintable() else " " for c in " ".join(said) or around).split())
+        if words:
+            raw["target"] = words[:120]
+            said.append(words)
     if required - raw.keys():
         raise Rejected("Missing field: " + ", ".join(sorted(required - raw.keys())))
     if raw.keys() - required - optional:
@@ -139,7 +152,20 @@ def parse(text):
         raw.setdefault("amount", 5)
     if kind == "key":
         raw["keys"] = _order([k.lower() if len(k) > 1 else k for k in raw["keys"]])
-    return Action(kind, raw, risk, note)
+    return Action(kind, raw, risk, " ".join(said))
+
+
+def aimed(action, edges):
+    """The same action with coordinates of the full picture. `edges` are those of the closer view, or None."""
+    args = dict(action.args)
+    if args.pop("view", "full") == "closer":
+        if not edges:
+            raise Rejected("There is no closer view now. Use coordinates of the full picture.")
+        left, top, right, bottom = edges
+        for name, low, high in (("x", left, right), ("y", top, bottom), ("to_x", left, right), ("to_y", top, bottom)):
+            if name in args:
+                args[name] = round(low + args[name] * (high - low) / 1000, 1)
+    return replace(action, args=args)
 
 
 def _number(value, low, high):
@@ -158,6 +184,9 @@ def _check(kind, name, value):
             raise Rejected("text must have 1 to 2000 characters.")
         if kind == "type" and any(not (c.isprintable() or c in "\n\t") for c in value):
             raise Rejected("text contains a character that cannot be typed.")
+    elif name == "view":
+        if value not in VIEWS:
+            raise Rejected("view must be full or closer.")
     elif name == "enter":
         if type(value) is not bool:
             raise Rejected("enter must be true or false.")

@@ -1,6 +1,7 @@
 """Plays the user's own mouse and keyboard on the hidden desktop. Refuses to run anywhere else.
 
-Arguments are timed steps: SECONDS:click:X:Y, SECONDS:move:X:Y or SECONDS:key:KEYSYM[+KEYSYM...].
+Arguments are timed steps: SECONDS:click:X:Y, SECONDS:move:X:Y, SECONDS:drag:X:Y:TO_X:TO_Y or
+SECONDS:key:KEYSYM[+KEYSYM...].
 """
 
 import os
@@ -51,9 +52,15 @@ begin = time.monotonic()
 for step in sys.argv[1:]:
     when, what, *rest = step.split(":")
     time.sleep(max(0, float(when) - (time.monotonic() - begin)))
-    if what in ("move", "click"):
-        move(*rest)
+    if what in ("move", "click", "drag"):
+        move(*rest[:2])
         time.sleep(.1)
+    if what == "drag":
+        send("NotifyPointerButton", "iu", 0x110, 1)
+        for part in range(1, 11):
+            time.sleep(.03)
+            move(*(int(a) + (int(b) - int(a)) * part / 10 for a, b in zip(rest[:2], rest[2:])))
+        send("NotifyPointerButton", "iu", 0x110, 0)
     if what == "click":
         send("NotifyPointerButton", "iu", 0x110, 1)
         send("NotifyPointerButton", "iu", 0x110, 0)

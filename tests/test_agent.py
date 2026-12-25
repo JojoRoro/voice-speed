@@ -55,7 +55,7 @@ class World:
         self.script = [s if isinstance(s, str) else json.dumps(s) for s in script]
         self.judge, self.planner = list(judge or ()), planner
         self.events, self.lines, self.stories, self.asked, self.approvals = [], [], [], [], []
-        self.spots = []
+        self.spots, self.waits, self.on_free, self.talk = [], 0, None, False
         self.now, self.dead, self.on_event, self.on_sleep = 0.0, False, None, None
         self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
         self.latest, self.pointer = Picture(0), (500, 500)
@@ -118,6 +118,14 @@ class World:
     async def more(self, reached):
         self.asked.append(reached)
         return self.go_on
+
+    async def free(self):
+        self.waits += 1
+        if self.on_free:
+            self.on_free()
+
+    def speaking(self):
+        return self.talk
 
     def has_focus(self):
         return self.focus
@@ -464,6 +472,84 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([pictures for *_, pictures in world.stories], [1, 2, 2, 2, 2, 1, 2, 1])
         self.assertNotIn("already had this closer view", world.stories[3][1])
         self.assertIn("already had this closer view", world.stories[4][1])
+
+
+    def test_click_in_the_closer_view(self):
+        inside = click(500, 1000, view="closer")
+        world = World({"action": "zoom", "x": 100, "y": 100}, inside, inside, DONE)
+        world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (125, 250))
+        world.run()
+        self.assertEqual(world.events, PRESSES)
+        self.assertIn("no closer view now", world.logged("problem")[0])
+
+
+class CorrectionTests(unittest.TestCase):
+    """The user says or types something while the task runs."""
+
+    def test_a_decision_from_before_is_dropped(self):
+        for reply in (click(), DONE):
+            world = World(reply, {"action": "done", "text": "Really"})
+            ask, told = world.ask, []
+
+            async def slow(role, build=None):
+                answer = await ask(role, build)
+                if not told:
+                    told.append(world.agent.tell("The other tab"))
+                return answer
+            world.ask = slow
+            self.assertEqual(world.run(), "Really")
+            self.assertEqual(world.events, [])
+            self.assertIn("The user adds: The other tab", world.stories[1][1])
+            self.assertIn("Your last reply was dropped, because the user added something", world.stories[1][1])
+
+    def test_words_right_before_an_action(self):
+        world = World(click(), DONE)
+        world.on_free = lambda: world.waits == 1 and world.agent.tell("The other tab")
+        world.run()
+        self.assertEqual((world.events, world.waits), ([], 1))
+        self.assertIn("Click “Button” at the left was dropped", world.stories[1][1])
+
+    def test_words_instead_of_an_approval(self):
+        world = World(click(target="Send"), DONE)
+
+        async def approve(*_):
+            world.agent.tell("The other button")
+            return False
+        world.approve = approve
+        world.run()
+        self.assertEqual((world.events, world.agent.refused, world.logged("decision")), ([], 0, []))
+        self.assertIn("“Send” at the left was dropped", world.stories[1][1])
+
+    def test_words_while_the_judge_looks(self):
+        world = World(DONE, DONE, judge=['{"verdict":"done","reason":"ok"}'] * 2)
+        ask = world.ask
+
+        async def during(role, build=None):
+            if role == "judge" and len(world.stories) == 1:
+                world.agent.tell("One more thing")
+            return await ask(role, build)
+        world.ask = during
+        world.run()
+        self.assertEqual(world.logged("done"), ["Finished"])
+        self.assertEqual([role for role, *_ in world.stories], ["actor", "judge", "actor", "judge"])
+
+    def test_pause_comes_before_the_decided_action(self):
+        world = World(click(), DONE)
+        world.on_free = lambda: setattr(world.agent, "pausing", True)
+        world.run()
+        self.assertEqual((world.events, world.logged("paused")), ([], ["Paused by you."]))
+
+    def test_talking_interrupts_without_a_pause(self):
+        world = World(click(), click(), DONE)
+
+        def talk(seconds):
+            if seconds == .35 and world.waits == 1:
+                world.talk = True
+                world.hands.interrupt("You started to talk.")
+        world.on_sleep = talk
+        world.run()
+        self.assertEqual((world.events, world.logged("paused")), (PRESSES, []))
+        self.assertIn("interrupted. You started to talk.", world.stories[1][1])
 
 
 class LimitTests(unittest.TestCase):

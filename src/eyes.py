@@ -108,7 +108,7 @@ class Picture:
         jpeg = self._convert(f"image/jpeg,width={width * double},height={height * double},pixel-aspect-ratio=1/1",
                              crop, width, height)
         edges = (left / self.width, top / self.height, (left + width) / self.width, (top + height) / self.height)
-        return jpeg, [round(e * 1000) for e in edges]
+        return jpeg, [e * 1000 for e in edges]
 
 
 class Eyes:

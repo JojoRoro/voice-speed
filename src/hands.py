@@ -27,9 +27,10 @@ class TakenOver(Exception):
 
 class Hands:
     def __init__(self, send, size, speed, typing_delay, symbol=character, sleep=asyncio.sleep,
-                 allowed=lambda: True):
+                 allowed=lambda: True, notice=lambda acting: None):
         self._send, self._symbol, self._sleep = send, symbol, sleep
         self._allowed = allowed  # asked before every event except releases
+        self._notice = notice  # told when an action begins and ends
         self.width, self.height = size
         self.speed, self.delay = speed, typing_delay / 1000
         self.position = (self.width / 2, self.height / 2)
@@ -51,11 +52,13 @@ class Hands:
     def action(self, still=lambda: True):
         """One action with all its pauses. It is interrupted as soon as `still` is no longer true."""
         self.acting, self._still = True, still
+        self._notice(True)
         try:
             yield
         finally:
             self.acting, self._still = False, lambda: True
             self._release()
+            self._notice(False)
 
     def stop(self):
         """Block new input at once, then let go of everything."""

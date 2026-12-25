@@ -3,8 +3,8 @@
 The parts it needs are passed in, so tests can run it with a fake model, screen and mouse:
   client  models.Client             eyes   eyes.Eyes
   hands   hands.Hands, or None when only looking is possible
-  ui      the main window: state, log, spent (plain calls); approve, ask, more, paused (await the user);
-          has_focus, untypeable (questions about the desktop)
+  ui      the main window: state, log, spent (plain calls); approve, ask, more, paused, free (await the user);
+          has_focus, untypeable, speaking (questions about the desktop and the user)
 """
 
 import asyncio
@@ -13,7 +13,7 @@ import re
 from math import dist
 from time import monotonic
 
-from actions import DIRECTIONS, INPUT, Rejected, describe, is_secret, must_ask, one_object, parse, plain_answer
+from actions import DIRECTIONS, INPUT, Rejected, aimed, describe, is_secret, must_ask, one_object, parse, plain_answer
 from hands import NEAR, RIGHT, TakenOver
 import prompts
 from vision import CELLS, Loops, cells, changed, replaced
@@ -53,8 +53,10 @@ class Agent:
         self.started, self.waited = clock(), 0.0
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
         self.closer = None  # the point the model looks at more closely, until its next action
+        self.view = None  # edges of the closer view that the model has right now
         self.warning = None  # from the judge, makes the next action need approval
         self.pausing = False
+        self.told = False  # the user added something that the model has not seen yet
 
     @property
     def can_act(self):
@@ -63,6 +65,15 @@ class Agent:
     def tell(self, text):
         """The user adds something while the task runs."""
         self.notes.append(Said(f"The user adds: {text}"))
+        self.told = True
+
+    def _overtaken(self, what):
+        """True when the user said something newer or wants a pause. The decision of the model is then outdated."""
+        if not (self.told or self.pausing):
+            return False
+        self.notes.append(f"{what} was dropped, because the user {'added something' if self.told else 'paused you'} "
+                          "before it happened.")
+        return True
 
     async def run(self):
         """Returns the closing text. Raises Problem or models.ModelError."""
@@ -75,8 +86,10 @@ class Agent:
                 return "Stopped at the limit."
             self.steps += 1
             reply = await self._ask("actor", self._actor_messages)
+            if self._overtaken("Your last reply"):
+                continue
             try:
-                action = parse(reply)
+                action = aimed(parse(reply), self.view)
             except Rejected as error:
                 action = None if self.can_act else plain_answer(reply)
                 if not action:
@@ -151,12 +164,14 @@ class Agent:
         # Called again for every attempt, so a backup model always decides on a new picture.
         self.restless = await self._changing()
         self.earlier, self.seen = self.seen, await self._picture()
+        self.told, self.view = False, None
         content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
                    _image(self.seen.jpeg())]
         if self.closer:
-            jpeg, (left, top, right, bottom) = self.seen.closer(*self.closer)
-            content += [_text(f"Closer view of the area from x {left} to {right} and y {top} to {bottom}. "
-                              "Your coordinates still refer to the full picture."), _image(jpeg)]
+            jpeg, self.view = self.seen.closer(*self.closer)
+            content += [_text("Closer view of the area from x {0:.0f} to {2:.0f} and y {1:.0f} to {3:.0f}. "
+                              "To aim at something in it, give x and y from 0 to 1000 across this closer view and "
+                              'add "view":"closer".'.format(*self.view)), _image(jpeg)]
         content.append(_text(prompts.REMINDER))
         system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY)
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
@@ -228,6 +243,8 @@ class Agent:
             self.unproven += 1
             self.notes.append(f"You said done, but a check disagrees: {verdict[1]}")
             return False
+        if self._overtaken("Your done"):
+            return False
         self.ui.log("done", action.text)
         if not verdict:
             if self.can_act:
@@ -256,7 +273,8 @@ class Agent:
             self.notes.append(f"Not done: the user's keyboard layout cannot type {bad}.")
             self.loops.failed = True
             return
-        if not await self._allowed(action, text):
+        await self._user(self.ui.free())  # never act while the user types or talks
+        if self._overtaken(text) or not await self._allowed(action, text) or self._overtaken(text):
             return
         self.ui.state("acting", text)
         try:
@@ -264,7 +282,10 @@ class Agent:
         except TakenOver as reason:
             self.notes.append(f"{text}: interrupted. {reason} It may have happened only in part.")
             self.loops.failed = True
-            await self._pause(str(reason))
+            if self.ui.speaking():
+                self.hands.obstacle = None  # no pause, the next step waits for the words
+            else:
+                await self._pause(str(reason))
             return
         self.ui.log("result", result)
         self.notes.append(f"{text}: {result}")
@@ -287,6 +308,8 @@ class Agent:
         spot = self.seen.marked(action.x, action.y) if action.x is not None else None
         exact = text if action.x is None else f"{text} (x {action.x:g}, y {action.y:g})"
         answer = await self._user(self.ui.approve(exact, reasons, spot))
+        if self.told and self._overtaken(text):  # new words instead of an answer
+            return False
         self.ui.log("decision", {True: "Allowed by you", False: "Refused by you"}.get(answer, "No answer in time, so no"))
         if answer:
             self.warning, self.refused = None, 0

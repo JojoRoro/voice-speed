@@ -32,8 +32,8 @@ class FakeRecorder:
         self.live = True
 
     def stop(self):
-        self.live = False
-        return b"sound"
+        sound, self.live = b"sound" if self.live else None, False
+        return sound
 
     cancel = stop
 
@@ -231,16 +231,21 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.window.recorder.live)
         self.assertFalse(self.window.mic.get_active())
 
-    def open(self, scope, error):
-        """Start a task whose session is open already and whose agent fails."""
+    def open(self, scope, error=None):
+        """Start a task whose session is open already and whose agent fails or succeeds."""
         closed = []
 
         class FailingAgent:
-            def __init__(self, *_):
-                pass
+            def __init__(_self, *arguments):
+                _self.notes = [*arguments[-1], "Click “Menu”: Done."]
+                self.earlier = arguments[-1]
 
-            async def run(self):
-                raise error
+            async def run(_self):
+                self.assertEqual(self.window.bar.get_visible(), self.window.floating)
+                self.assertEqual(self.window.get_visible(), not self.window.floating)
+                if error:
+                    raise error
+                return "It is open"
 
         async def job():
             self.window.portal = SimpleNamespace(close=lambda: closed.append("portal"))
@@ -261,13 +266,125 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(self.logged("session")[-1], "Sharing and input are off.")
             self.assertEqual((self.window.portal, self.window.task, self.window.current), (None, None, "idle"))
 
-    def test_errors_end_a_recording_and_forget_the_past(self):
-        self.window.past = ["Earlier task: something private"]
+    def test_errors_end_a_recording(self):
         self.window.mic.set_active(True)
         self.assertTrue(self.window.recorder.live)
         self.open("screen", main.ModelError("No."))
         self.assertEqual((self.window.recorder.live, self.window.mic.get_active()), (False, False))
-        self.assertEqual((self.window.past, self.window.current), ([], "idle"))
+        self.assertEqual((self.window.detail_label.get_label()[:17], self.window.current), ("Nothing is shared", "idle"))
+
+    def test_the_next_task_knows_the_earlier_ones(self):
+        self.open("screen", main.ModelError("No."))
+        self.assertEqual(self.earlier, [])
+        self.window.stop("Stopped by you")
+        self.open("screen")
+        broken = ["Earlier task: Do something", "It ended early, before it was complete.", "Its last steps: Click “Menu”: Done."]
+        self.assertEqual(self.earlier, broken)
+        self.open("screen")
+        self.assertEqual(self.earlier, broken + ["Earlier task: Do something", "Its result: It is open"])
+        # Another server never took part in those tasks.
+        self.settings.roles["judge"] = [Choice("cloud", "judge")]
+        self.open("screen")
+        self.assertEqual(self.earlier, [])
+        self.settings.roles["judge"] = []
+        self.open("screen")
+        self.assertEqual(len(self.earlier), 2)
+        self.assertIn("Main model eyes at Home, reasoning lowest available.", self.logged("session"))
+
+    def test_the_bar_replaces_the_window_while_sharing(self):
+        bar = self.window.bar
+        self.assertFalse(bar.get_visible())
+        APP.activate_action("floating")
+        self.open("screen")
+        self.assertEqual((bar.get_visible(), self.window.get_visible()), (True, False))
+        self.assertEqual(bar.message.get_label(), "Do something")
+        self.assertTrue(bar.line.get_visible())
+        bar.full.emit("clicked")
+        self.assertTrue(self.window.get_visible())
+        self.window.close()  # only the log, because the bar is still there
+        self.assertEqual((bar.get_visible(), self.window.get_visible()), (True, False))
+        self.assertIsNotNone(self.window.portal)
+        bar.stop.emit("clicked")
+        self.assertEqual((bar.get_visible(), self.window.get_visible(), self.window.portal), (False, True, None))
+        self.open("screen", main.ModelError("No."))
+        self.assertEqual((bar.get_visible(), self.window.get_visible()), (False, True))
+
+    def test_clicks_pass_through_the_bar_only_during_an_action(self):
+        bar, solid = self.window.bar, []
+        bar._region = lambda region: solid.append(region is None)
+        self.window._acting(True)  # nothing to do while the bar is hidden
+        self.window._compact(True)
+        self.assertEqual(solid, [True])
+        self.window._acting(True)
+        self.window._acting(False)
+        self.assertFalse(solid[-1])
+        self.run_(asyncio.sleep(.35))
+        self.assertTrue(solid[-1])
+        self.window._acting(True)
+        self.window.stop("Stopped by you")
+        self.window._compact(True)
+        self.assertTrue(solid[-1])
+
+    def test_the_bar_mirrors_the_window(self):
+        bar, window = self.window.bar, self.window
+        self.window.state("acting", "Click “Menu”")
+        self.assertEqual((bar.orb.get_icon_name(), bar.detail.get_label()), ("input-mouse-symbolic", "Click “Menu”"))
+        window.log("say", "I found it")
+        window.log("result", "Done.")
+        self.assertEqual((bar.message.get_label(), bar.scroller.get_visible()), ("I found it", True))
+        bar.mic.set_active(True)
+        self.assertTrue(window.recorder.live)
+        self.assertTrue(bar.orb.has_css_class("listening"))
+        window.state("thinking")  # does not hide that the microphone is on
+        self.assertEqual((window.current, window.title_label.get_label()), ("thinking", "Listening"))
+        window.recorder.cancel()
+        window.task = window.agent = SimpleNamespace(cancel=lambda: None)
+        window.refresh()
+        self.assertEqual((bar.line.get_visible(), bar.keyboard.get_visible()), (False, True))
+        bar.keyboard.set_active(True)
+        self.assertTrue(bar.line.get_visible())
+        bar.entry.set_text("Later")
+        self.assertEqual(window.entry.get_text(), "Later")
+        bar.quiet()
+        self.assertTrue(bar.line.get_visible())  # never hides words that were not sent
+        bar.entry.set_text("")
+        self.assertFalse(bar.line.get_visible())
+        window.state("paused", "Paused by you.")
+        self.assertEqual(bar.pause.get_icon_name(), "media-playback-start-symbolic")
+        window.task = window.agent = None
+
+    def test_the_agent_waits_for_the_user(self):
+        async def waits(begin, end):
+            begin()
+            waiting = asyncio.ensure_future(self.window.free())
+            await asyncio.sleep(.25)
+            self.assertFalse(waiting.done())
+            end()
+            await asyncio.wait_for(waiting, 1)
+        window = self.window
+        self.run_(asyncio.wait_for(window.free(), .1))
+        self.run_(waits(lambda: window.entry.set_text("No, the"), lambda: window.entry.set_text("")))
+        self.run_(waits(lambda: window._touched(.4), lambda: None))
+        window.client.transcribe = lambda _sound: asyncio.sleep(.1, "")
+        self.run_(waits(lambda: window.mic.set_active(True), lambda: window.mic.set_active(False)))
+
+    def test_new_words_while_an_approval_waits(self):
+        told = []
+        self.window.agent = SimpleNamespace(tell=told.append)
+
+        def say(text):
+            async def act(_approval):
+                self.assertTrue(self.window.submit(text))
+                await asyncio.sleep(.05)
+                if text == "Yes.":
+                    self.assertFalse(self.window.approval.answer.done())
+                    self.window.decide(False)
+            return act
+        self.assertIs(self.approve(say("Yes.")), False)
+        self.assertEqual((told, self.window.bar.message.get_label()[:17]), ([], "Words never count"))
+        self.assertIs(self.approve(say("The other one")), False)
+        self.assertEqual(told, ["The other one"])
+        self.window.agent = None
 
     def rows(self):
         return sum(1 for _ in self.window.rows)

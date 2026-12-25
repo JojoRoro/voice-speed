@@ -6,6 +6,7 @@ from access import APP_ID, inspect_access, shut_out_x11
 X11_OUT = shut_out_x11()  # first, before anything starts a thread
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import math
 import os
@@ -22,10 +23,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 import actions
 from agent import Agent, Problem
+from bar import Bar
 from eyes import Eyes
 from hands import Hands
 from models import Client, ModelError
 from portal import Portal
+from reasoning import LABELS
 from store import Store, Vault
 from tasks import spawn
 from voice import Recorder
@@ -47,6 +50,8 @@ MARKS = {"request": "You", "action": "Action", "decision": "Decision", "result":
          "done": "Finished", "problem": "Problem", "check": "Check", "session": "Session"}
 SCOPES = ("window", "screen")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
+YES = ("yes", "yes please", "ok", "okay", "allow", "allow once", "ja", "ja bitte", "erlauben")
+TALKING = "You started to talk."
 
 
 def symbol(char):
@@ -79,12 +84,18 @@ class Window(Adw.ApplicationWindow):
         self.entries = []  # (time, kind, text), the session log
         self.following = True  # keep the newest log entry in view, until the user scrolls up
         self.unshown = []  # (kind, text) of entries without a row yet
-        self.past = []  # what earlier tasks in this session did
+        self.past = deque(maxlen=3)  # what the last tasks did, one list of notes for each
+        self.receivers = set()  # addresses that know about them
+        self.floating = False  # KDE keeps our small bar on top, see tools/start.sh
+        self.hold = 0.0  # the agent does not act before this time, because the user types or reaches for the bar
         self.talking = None  # task that turns speech into text
         self.turn = 0  # counts up whenever a spoken answer would mean something else
         self.where = ""
         self._build()
+        self.bar = Bar(self, self._touched)
+        self._guard(self.bar)
         self.connect("close-request", self._closing)
+        self.connect("destroy", lambda *_: self.bar.destroy())
         self.state("idle")
         if self.store.problem:
             self.log("problem", self.store.problem)
@@ -150,6 +161,7 @@ class Window(Adw.ApplicationWindow):
         options.append(self.money)
         self.entry = Gtk.Entry(hexpand=True, placeholder_text="What should I do?", max_length=2000)
         self.entry.connect("activate", self._submitted)
+        self.entry.connect("changed", self._typed)
         self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text="Talk")
         self.mic.connect("toggled", self._mic_toggled)
         self.send = Gtk.Button(label="Start", css_classes=["suggested-action"])
@@ -171,6 +183,27 @@ class Window(Adw.ApplicationWindow):
         self.set_content(view)
         self._guard(self)
 
+    # The small bar
+
+    def _compact(self, on):
+        """While something is shared, the small bar takes the place of this window."""
+        if on:
+            self.bar.appear()
+            self.set_visible(False)
+        elif self.bar.get_visible():
+            self.bar.set_visible(False)
+            self.present()
+
+    def _touched(self, seconds):
+        self.hold = max(self.hold, monotonic() + seconds) if seconds else 0.0
+
+    def _typed(self, entry):
+        self._touched(15 if entry.get_text() else 0)
+        self.refresh()
+
+    def _acting(self, on):
+        self.bar.through(on and self.bar.get_visible())
+
     def _guard(self, window):
         """While the agent acts, input that reaches our own windows may be its own. Ignore it and pause.
 
@@ -184,11 +217,12 @@ class Window(Adw.ApplicationWindow):
                 return False
             if not (self.hands and self.hands.busy):
                 return False
-            if event.get_event_type() == Gdk.EventType.BUTTON_PRESS and window is self:
+            if event.get_event_type() == Gdk.EventType.BUTTON_PRESS:
                 _, x, y = event.get_position()
-                dx, dy = self.get_surface_transform()
-                spot = self.pick(x - dx, y - dy, Gtk.PickFlags.DEFAULT)
-                if spot and (spot is self.stop_button or spot.is_ancestor(self.stop_button)):
+                dx, dy = window.get_surface_transform()
+                spot = window.pick(x - dx, y - dy, Gtk.PickFlags.DEFAULT)
+                stop = self.stop_button if window is self else self.bar.stop
+                if spot and (spot is stop or spot.is_ancestor(stop)):
                     return False
             self.hands.interrupt("The mouse or keyboard reached the Voice Speed window while the agent was acting. "
                                  "Move this window out of the way.")
@@ -212,13 +246,23 @@ class Window(Adw.ApplicationWindow):
             "Choose the AI model that looks at your screen, for example from OpenRouter or LM Studio.")
         self.stack.set_visible_child(self.scroller if self.entries else self.empty)
         self.mic.set_visible(bool(self.store.settings.roles["speech"]))
-        self.entry.set_placeholder_text("Your answer" if self.waiting else
+        self.entry.set_placeholder_text("Your answer" if self.waiting and self.current != "paused" else
                                         "Add something" if running else "What should I do?")
         self.send.set_label("Continue" if self.waiting else "Add" if running else "Start")
         self.send.set_sensitive(self.access and ready)
+        self.bar.refresh(running and not self.waiting)
 
     def state(self, name, detail=None):
-        self.current = name
+        self.current, self.detail = name, detail
+        self._show_state()
+
+    def _show_state(self):
+        """The microphone comes first, whatever else happens at the same time."""
+        name, detail = self.current, self.detail
+        if self.recorder.live:
+            name, detail = "listening", "The microphone is on."
+        elif self.talking:
+            name = "hearing"
         title, icon = STATES[name]
         self.title_label.set_label(title)
         self.symbol.set_from_icon_name(icon)
@@ -229,19 +273,22 @@ class Window(Adw.ApplicationWindow):
                       if not self.access else "Nothing is shared. The microphone is off.")
         self.detail_label.set_label(detail)
         self.detail_label.set_tooltip_text(detail)
-        if name not in ("waiting", "acting"):
+        self.bar.show_state(name, detail)
+        if self.current not in ("waiting", "acting"):
             self._show_rows()
-        self.pause_button.set_label("Resume" if name == "paused" else "Pause")
+        self.pause_button.set_label("Resume" if self.current == "paused" else "Pause")
         self.refresh()
 
-    def log(self, kind, text):
-        """Add to the session log.
+    def log(self, kind, text, tell=False):
+        """Add to the session log. The bar shows what is said, and other entries with `tell`.
 
         While the agent decides and acts, new rows wait for the next state. Otherwise this window
         would change the screen that the agent compares, and it would hold back its own keys.
         """
         self.entries.append((time.strftime("%H:%M:%S"), kind, text))
         self.unshown.append((kind, text))
+        if tell or kind in ("request", "action", "say", "done"):
+            self.bar.say(kind, text)
         if not self.agent:
             self._show_rows()
 
@@ -288,7 +335,7 @@ class Window(Adw.ApplicationWindow):
         Buttons are safe here: the agent cannot send any input while an approval waits. The code
         changes every time, so an old notification or another program cannot answer.
         """
-        if self.is_active() and not code:
+        if (self.is_active() or self.bar.get_visible()) and not code:
             return
         notice = Gio.Notification.new(title)
         notice.set_body(text)
@@ -322,6 +369,16 @@ class Window(Adw.ApplicationWindow):
         if text.lower().strip(" .!") in ("stop", "stopp"):
             self.stop("Stopped by you")
             return True
+        self.hold = 0.0
+        if self.approval and text:
+            if text.lower().strip(" .!") in YES:
+                self.log("problem", "Words never count as an approval. Press Allow once.", tell=True)
+            else:
+                self.log("request", text)
+                if self.agent:
+                    self.agent.tell(text)
+                self.decide(False)
+            return True
         if self.waiting:
             self.log("request", text or "Continue")
             self.waiting.set_result(text)
@@ -342,16 +399,19 @@ class Window(Adw.ApplicationWindow):
 
     async def _work(self, goal, scope):
         """One task from the request to the result. Stopping cancels it at any point."""
-        well = False
+        well, agent, past, result = False, None, [], "It ended early, before it was complete."
         try:
             if not self.portal and not await self._open_session(scope):
                 self.log("session", "Cancelled. Nothing was shared.")
                 return
-            self.agent = Agent(goal, self.client, self.eyes, self.hands, self, self.store.settings, self.past[-6:])
+            if self.floating:
+                self._compact(True)
+            self.log("session", self._models())
+            past = self._earlier()
+            agent = self.agent = Agent(goal, self.client, self.eyes, self.hands, self, self.store.settings, past)
             self.refresh()
-            result = await self.agent.run()
-            self.past += [f"Earlier task: {goal}", f"Its result: {result}"]
-            self.notify_user("Finished", result)
+            result = f"Its result: {await agent.run()}"
+            self.notify_user("Finished", result.partition(": ")[2])
             well = True
         except (Problem, ModelError) as error:
             self.log("problem", str(error))
@@ -360,6 +420,9 @@ class Window(Adw.ApplicationWindow):
             self.log("problem", "Something went wrong inside the app, so the task ended.")
             raise  # tasks.py reports where
         finally:
+            if agent:
+                steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
+                self.past.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
                 self.turn += 1
                 self.task = self.agent = None
@@ -368,6 +431,25 @@ class Window(Adw.ApplicationWindow):
                     self.log("session", "Sharing and input are off.")
                 self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
                 self.state("idle")
+
+    def _earlier(self):
+        """Notes about the last tasks, unless a server would get them that was not part of those tasks."""
+        roles, provider = self.store.settings.roles, self.store.provider
+        receivers = {provider(choice.provider).address.origin
+                     for role in ("actor", "judge", "planner") for choice in roles[role]}
+        if not receivers <= self.receivers:
+            self.past.clear()
+        self.receivers = receivers
+        return [note for task in self.past for note in task]
+
+    def _models(self):
+        """Which models work on this task. It explains a lot when someone reads the log."""
+        used = []
+        for role, name in (("actor", "Main model"), ("judge", "judge"), ("planner", "planner")):
+            for choice in self.store.settings.roles[role][:1]:
+                provider = self.store.provider(choice.provider).name
+                used.append(f"{name} {choice.model} at {provider}, reasoning {LABELS[choice.reasoning].lower()}")
+        return "; ".join(used) + "."
 
     async def _open_session(self, scope):
         settings = self.store.settings
@@ -431,9 +513,13 @@ class Window(Adw.ApplicationWindow):
             self.hands = Hands(lambda method, signature, *values:
                                portal.send_input(node, method, signature, *values),
                                size, settings.pointer_speed, settings.typing_delay, symbol,
-                               allowed=lambda: settings.whole_screen and settings.mode != "look")
+                               allowed=lambda: settings.whole_screen and settings.mode != "look",
+                               notice=self._acting)
         self.log("session", "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
                  "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
+        if not self.floating:
+            self.log("session", "Open the app with the newest start.sh to get a small bar that stays on top instead "
+                                "of this window. It needs KDE Plasma 6.6.")
         return True
 
     async def _disclose(self, scope):
@@ -486,8 +572,9 @@ class Window(Adw.ApplicationWindow):
         dialog.set_default_response("no")
         answer = asyncio.get_running_loop().create_future()
         dialog.connect("response", lambda _d, response: answer.done() or answer.set_result(response == "yes"))
-        self.present()
-        dialog.present(self)
+        parent = self.bar if self.bar.get_visible() else self
+        parent.present()
+        dialog.present(parent)
         try:
             return await answer
         finally:
@@ -573,10 +660,12 @@ class Window(Adw.ApplicationWindow):
         return await self._answer()
 
     async def paused(self, reason):
-        self.log("problem" if reason != "Paused by you." else "session", reason)
-        self.state("paused", reason)
+        self.log("problem" if reason != "Paused by you." else "session", reason, tell=True)
+        self.state("paused", "Press Continue when you are ready.")
         self.notify_user("Paused", reason)
         await self._answer()
+        if self.bar.message.get_label() == reason:
+            self.bar.say("say", "")
         self.state("thinking")
 
     async def _answer(self):
@@ -599,8 +688,24 @@ class Window(Adw.ApplicationWindow):
         return await self._confirm("Limit reached", f"This task has used {reached}. Continue with the same "
                                    "limits again? You can change them in the settings.", "Continue")
 
+    def speaking(self):
+        return self.recorder.live or self.talking is not None
+
+    async def free(self):
+        """Wait until the user is done talking, typing or using the bar."""
+        if self.speaking() or monotonic() < self.hold:
+            self.state("thinking", "Waiting until you are done.")
+        while self.speaking() or monotonic() < self.hold:
+            await asyncio.sleep(.1)
+        for _ in range(10):  # KDE needs a moment to give the keyboard back
+            if not self.bar.is_active():
+                break
+            await asyncio.sleep(.1)
+        if self.hands and self.hands.obstacle == TALKING:
+            self.hands.obstacle = None  # it came right after an action
+
     def has_focus(self):
-        return self.is_active() or bool(self.approval and self.approval.window.is_active())
+        return self.is_active() or self.bar.is_active() or bool(self.approval and self.approval.window.is_active())
 
     def untypeable(self, text):
         """The first character that the current keyboard layout cannot produce, or None."""
@@ -632,25 +737,24 @@ class Window(Adw.ApplicationWindow):
         try:
             self.recorder.start()
         except RuntimeError as error:
-            self.log("problem", str(error))
+            self.log("problem", str(error), tell=True)
             self.mic.set_active(False)
             return
-        self.before = self.current, self.detail_label.get_label()
-        self.state("listening", "The microphone is on.")
+        if self.hands and self.hands.busy:
+            self.hands.interrupt(TALKING)  # the keys of the shortcut would mix with the agent's
+        self._show_state()
 
     def _heard(self):
         sound = self.recorder.stop()
-        if self.current == "listening":
-            self.state(*self.before)
         if sound:
             self.talking = spawn(self._recognise(sound))
-        self.refresh()
+        self._show_state()
 
     async def _recognise(self, sound):
         try:
             text = (await self.client.transcribe(sound)).strip()
             if not text:
-                self.log("problem", "No speech was recognised.")
+                self.log("problem", "No speech was recognised.", tell=True)
                 return
             self.entry.set_text(text)  # always shown
             # Step by step, or when the situation changed meanwhile, the user presses the button.
@@ -658,10 +762,11 @@ class Window(Adw.ApplicationWindow):
             if text.lower().strip(" .!") in ("stop", "stopp") or same and self.store.settings.mode != "step":
                 self._submitted()
         except ModelError as error:
-            self.log("problem", str(error))
+            self.log("problem", str(error), tell=True)
         finally:
-            self.talking = None
-            self.refresh()
+            if self.talking is asyncio.current_task():
+                self.talking = None
+                self._show_state()
 
     # Stopping
 
@@ -691,7 +796,7 @@ class Window(Adw.ApplicationWindow):
         self.state("stopped")
 
     def _close_session(self):
-        """End sharing, input and recording, and forget what was done with them."""
+        """End sharing, input and recording."""
         hands, self.hands = self.hands, None
         if hands:
             hands.stop()
@@ -703,12 +808,15 @@ class Window(Adw.ApplicationWindow):
             portal.close()
         self.recorder.cancel()  # without the portal, letting go of the talk key would go unnoticed
         self.mic.set_active(False)
-        self.past = []  # the next session may use another provider
         self.scope, self.keys = None, {}
+        self._compact(False)
         self.preview.set_visible(False)
         self.preview.set_paintable(None)
 
     def _closing(self, *_):
+        if self.bar.get_visible():  # this window is only open for the log
+            self.set_visible(False)
+            return True
         self.stop("Closed")
         self.client.close()
         self.get_application().quit()
@@ -779,11 +887,20 @@ def prepare(app):
     answer.connect("activate", lambda _a, value: [
         w.answered(value.get_string()) for w in app.get_windows() if isinstance(w, Window)])
     app.add_action(answer)
+    # Sent by the script that tools/start.sh gives to KDE. Without it the bar could end up behind other windows.
+    floating = Gio.SimpleAction.new("floating", None)
+    floating.connect("activate", lambda *_: [
+        setattr(w, "floating", True) for w in app.get_windows() if isinstance(w, Window)])
+    app.add_action(floating)
+
+
+def open_window(app):
+    (next((w for w in app.get_windows() if isinstance(w, Window)), None) or Window(app)).present()
 
 
 def main():
     app = Adw.Application(application_id=APP_ID)
-    app.connect("activate", lambda a: (a.get_windows() or [Window(a)])[0].present())
+    app.connect("activate", open_window)
     prepare(app)
     return app.run(sys.argv)
 

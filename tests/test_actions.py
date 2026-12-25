@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from actions import FIELDS, INPUT, Rejected, describe, is_secret, keysym, character, must_ask, parse, plain_answer
+from actions import FIELDS, INPUT, Rejected, aimed, describe, is_secret, keysym, character, must_ask, parse, plain_answer
 
 
 def make(**fields):
@@ -66,6 +66,31 @@ class ParsingTests(unittest.TestCase):
         ):
             with self.subTest(text=text[:80]), self.assertRaises(Rejected):
                 parse(text)
+
+    def test_words_in_unexpected_places(self):
+        """Seen from real models. The words stay in reach of the approval rules."""
+        zoom = parse('{"action":"zoom","x":1,"y":2,"target":"The leftmost tab"}')
+        self.assertEqual((zoom.args, zoom.note), ({"x": 1, "y": 2}, "The leftmost tab"))
+        for text in ('{"action":"click","x":1,"y":2,"risk":"none","reason":"Send the\\nmail"}',
+                     'Send the\nmail {"action":"click","x":1,"y":2,"risk":"none"}'):
+            action = parse(text)
+            self.assertEqual(action.target, "Send the mail")
+            self.assertTrue(must_ask(action))
+        self.assertEqual(len(make(action="move", x=1, y=1, note="a" * 300).target), 120)
+        self.assertTrue(must_ask(make(action="click", x=1, y=1, risk="none", note="a " * 200 + "delete")))
+        for text in ('{"action":"click","x":1,"y":2,"risk":"none"}', '{"action":"zoom","x":1,"y":2,"target":["Send"]}'):
+            self.assertRaises(Rejected, parse, text)
+
+    def test_aim_in_the_closer_view(self):
+        edges = [500, 0, 750, 250.4]
+        self.assertEqual(aimed(click(x=500, y=1000, view="closer"), edges).args, {"x": 625, "y": 250.4, "target": "OK"})
+        drag = aimed(make(action="drag", x=0, y=0, to_x=1000, to_y=500, target="File", view="closer"), edges)
+        self.assertEqual((drag.x, drag.y, drag.to_x, drag.to_y), (500, 0, 750, 125.2))
+        for action in (click(x=500, y=1000), click(x=500, y=1000, view="full")):
+            self.assertEqual(aimed(action, edges), click(x=500, y=1000))
+        self.assertRaises(Rejected, aimed, click(view="closer"), None)
+        self.assertRaises(Rejected, click, view="zoomed")
+        self.assertRaises(Rejected, make, action="key", keys=["a"], view="closer")
 
     def test_key_order_and_symbols(self):
         self.assertEqual(make(action="key", keys=["S", "Shift", "CTRL"]).keys, ["ctrl", "shift", "s"])

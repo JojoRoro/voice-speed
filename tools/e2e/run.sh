@@ -21,11 +21,19 @@ if [ -n "${PLASMA:-}" ]; then
     plasmashell > "$HIDDEN/plasma.log" 2>&1 &
     sleep 2
 fi
-test -d .build/probe || flatpak build-init .build/probe "$id" org.gnome.Platform org.gnome.Platform 50
+test -d .build/practice || flatpak build-init .build/practice org.example.Practice org.gnome.Platform org.gnome.Platform 50
+# What tools/start.sh does for the control bar. BAR=0 plays a desktop without it, and BAR_AT=X,Y puts it there.
+if [ "${BAR:-1}" = 1 ]; then
+    sed -n "/<< 'JS'/,/^JS\$/p" tools/start.sh | sed '1d;$d' > "$HIDDEN/bar.js"
+    [ -z "${BAR_AT:-}" ] || sed -i "s/^let place = null;/let place = { x: ${BAR_AT%,*}, y: ${BAR_AT#*,} };/" "$HIDDEN/bar.js"
+    kwin="gdbus call --session --dest org.kde.KWin"
+    number=$($kwin --object-path /Scripting --method org.kde.kwin.Scripting.loadScript "$HIDDEN/bar.js" bar | tr -dc 0-9)
+    $kwin --object-path "/Scripting/Script$number" --method org.kde.kwin.Script.run > /dev/null
+fi
 python3 -B tools/e2e/server.py "$HIDDEN/port" "$2" "$HIDDEN/server.log" 2> "$HIDDEN/server.err" &
 server=$!
 flatpak build --runtime --socket=wayland --die-with-parent --bind-mount=/app/e2e="$PWD/tools/e2e" \
-    --bind-mount=/app/out="$HIDDEN" .build/probe python3 -B /app/e2e/target.py /app/out/target.log > "$HIDDEN/target.err" 2>&1 &
+    --bind-mount=/app/out="$HIDDEN" .build/practice python3 -B /app/e2e/target.py /app/out/target.log > "$HIDDEN/target.err" 2>&1 &
 target=$!
 [ -z "${TARGET_ENDS:-}" ] || ( sleep "$TARGET_ENDS"; kill $target ) &
 trap 'kill $server $target 2> /dev/null || true' EXIT

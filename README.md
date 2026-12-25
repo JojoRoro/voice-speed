@@ -19,6 +19,8 @@ Flatpak offers to download the GNOME 50 runtime if you do not have it. Installin
 
 Always open the app with [start.sh](tools/start.sh). It leaves out the accessibility access that Flatpak normally adds, and the app refuses to share anything with it. The script also turns the pointer blue until the app closes. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If it ever stays blue, run `start.sh` again and close the app, or run `plasma-apply-cursortheme breeze_cursors`.
 
+On KDE Plasma 6.6 or newer, `start.sh` also gives KDE's window manager a small script until the app closes. It keeps the control bar on top, leaves this app's windows out of shared pictures and returns the keyboard to the window you were using. A sandboxed app cannot do that itself. The script is in `start.sh`, and it changes no other window. After an update, download `start.sh` again too.
+
 To remove the app and its data:
 
 ```sh
@@ -33,11 +35,17 @@ flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
 
 A judge model that checks progress, a planner for when the main model is stuck, backups for each and a speech model for the microphone button are optional.
 
-To keep the window visible, open its menu with Alt+F3 and choose **More Actions → Keep Above Others**.
+## The control bar
+
+While something is shared, a small bar at the top of the screen takes the place of the window. It shows what the agent is doing and what it says, with buttons to talk, type, pause, show the full window with the log, and stop. Drag it wherever you like. The agent cannot see the bar, and its own clicks pass through to what is below.
+
+Talk or type at any time. The agent waits until you are done, drops what it was about to do and goes on with what you said. It also remembers your last three tasks until the app closes, so "no, the other one" works after a stop.
+
+Without the script from `start.sh`, the app keeps its normal window. To keep that one visible, open its menu with Alt+F3 and choose **More Actions → Keep Above Others**.
 
 ## Staying in control
 
-- **Stop** with the button, Meta+Shift+Backspace (you can change the key when your desktop asks), your desktop's sharing indicator, or by closing the app. Stopping ends sharing, input and the microphone.
+- **Stop** with the red button, Meta+Shift+Backspace (you can change the key when your desktop asks), your desktop's sharing indicator, or by closing the app. Stopping ends sharing, input and the microphone.
 - **Take over** by moving the mouse. The agent pauses until you press Continue.
 - **Approve.** Risky actions wait for you, with a picture of the target. These include Enter, shortcuts, commands, and anything that may send, buy or delete something. No answer within 90 seconds means no. Your voice never counts as approval.
 - **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. You can change these.
@@ -48,7 +56,7 @@ To keep the window visible, open its menu with Alt+F3 and choose **More Actions 
 - The check for risky actions reads what the model says about its own action and looks for telling words and keys. It can miss something. **Ask before every action** does not depend on it.
 - The app sees pixels. It cannot always know which window has the keyboard or what a button will do. Text on the screen can trick a model.
 - A model could use a terminal, browser or settings window that is visible on the shared screen.
-- Your provider receives pictures of everything you share and what you ask. The app names each provider before anything is sent to it for the first time.
+- Your provider receives pictures of everything you share, what you ask, and notes about your last tasks if it worked on those too. The app names each provider before anything is sent to it for the first time.
 - With one window shared, the agent can only look, because keys and clicks could land in other windows.
 - One screen at a time. The microphone listens only while you hold the shortcut or the button is on.
 
@@ -84,4 +92,4 @@ No test uses a real provider or a real microphone.
 - Pictures: [eyes.py](src/eyes.py) and [vision.py](src/vision.py)
 - Network and keys: [models.py](src/models.py), [address.py](src/address.py) and [store.py](src/store.py)
 - Desktop permissions: [portal.py](src/portal.py) and [access.py](src/access.py)
-- Interface: [main.py](src/main.py), [settings_ui.py](src/settings_ui.py) and [voice.py](src/voice.py)
+- Interface: [main.py](src/main.py), [bar.py](src/bar.py), [settings_ui.py](src/settings_ui.py) and [voice.py](src/voice.py)
