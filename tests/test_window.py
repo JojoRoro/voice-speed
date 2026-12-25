@@ -422,6 +422,14 @@ class WindowTests(unittest.TestCase):
         self.assertEqual((window.recorder.live, self.logged("problem")), (True, []))
         self.hear("Wait!")
         self.assertEqual(told[-1], "pausing")
+        # Somebody else was talking. Nothing is sent, and the log does not repeat itself.
+        self.assertEqual(window.recorder.margin, 12)
+        for _ in range(2):
+            window.recorder.begins()
+            window.recorder.ends(None)
+            window.recorder.missed(14.4)
+        self.assertFalse(window.heard or window.talking)
+        self.assertEqual(len([t for t in self.logged("timing") if "14 dB quieter" in t]), 1)
         # In step by step mode the button decides.
         self.settings.mode = "step"
         self.hear("Go on")

@@ -326,6 +326,10 @@ class SettingsDialogWidgetTests(unittest.TestCase):
         self.assertEqual(self.store.settings.mode, "step")
         self.assertEqual(self.changes, 1)
 
+        dialog._voices_row.set_selected(0)
+        self.assertEqual(self.store.settings.voices, "all")
+        self.changes = 1
+
         # Change limits
         dialog._steps_row.set_value(75)
         dialog._usd_row.set_value(2.5)

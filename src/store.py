@@ -13,6 +13,8 @@ import reasoning
 
 ROLES = ("actor", "planner", "judge", "speech")
 MODES = ("yolo", "supervised", "step", "look")
+# Which voices count while the microphone is left on: how many dB quieter than the user they may be.
+VOICES = {"all": None, "near": 12, "nearest": 9}
 LIMITS = {"pointer_speed": (200, 5000), "typing_delay": (1, 300), "max_steps": (1, 500),
           "max_minutes": (1, 240), "max_usd": (0.01, 100.0)}
 
@@ -52,6 +54,7 @@ class Settings:
     max_steps: int = 40
     max_minutes: int = 10
     max_usd: float = 0.5
+    voices: str = "near"
     # "origin kind" pairs the user has been told about, kind is screenshots, text or voice.
     disclosed: list = field(default_factory=list)
 
@@ -81,6 +84,8 @@ def load(text):
         raise ValueError("model without a provider")
     if result.mode not in MODES or type(result.whole_screen) is not bool:
         raise ValueError("bad control settings")
+    if result.voices not in VOICES:
+        raise ValueError("unknown choice of voices")
     for name, (low, high) in LIMITS.items():
         if not low <= getattr(result, name) <= high:
             raise ValueError(f"{name} out of range")

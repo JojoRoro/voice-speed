@@ -47,7 +47,8 @@ With a speech model set up, press the microphone button once and leave it on. Th
 
 - As soon as you start, the agent's mouse and keyboard stop. When you pause for about a second, your words are turned into text. A request that is still running is dropped, and the agent goes on with what you said. If nothing runs, your words start a new task.
 - While you say nothing, nothing happens and no sound leaves your computer. The app itself notices when there is a voice.
-- What your speakers play is taken out of the microphone's sound, so a video should not count as you. Someone else in the room does, so turn the microphone off for a conversation.
+- What your speakers play is taken out of the microphone's sound, so a video should not count as you. Someone else in the room can.
+- Voices that are clearly quieter than yours are ignored, such as people further away. The first voice after you turn the microphone on counts as you, and the app keeps learning how loud you are. It goes by loudness and cannot recognise you: somebody next to you, or as loud as you, still counts, so turn the microphone off for a conversation. If it ignores you, talk louder. You can change this in Settings under Control.
 - "Stop", "pause" and "clear the context" work at once, without the model.
 - Stopping always turns the microphone off, and it is never on when the app opens.
 

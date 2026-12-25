@@ -30,7 +30,7 @@ from hearing import RATE
 from models import Client, ModelError
 from portal import Portal
 from reasoning import LABELS
-from store import Store, Vault
+from store import VOICES, Store, Vault
 from tasks import spawn
 from voice import Recorder
 
@@ -100,6 +100,8 @@ class Window(Adw.ApplicationWindow):
         self.floating = False  # KDE keeps our small bar on top, see tools/start.sh
         self.hold = 0.0  # the agent does not act before this time, because the user types or reaches for the bar
         self.talking = None  # task that turns speech into text
+        self.recorder.margin, self.recorder.missed = VOICES[self.store.settings.voices], self._left_out
+        self.left_out = None  # when the log last said so
         self.heard = deque()  # (sound, turn) still to be turned into text. No turn if the microphone was left on
         self.held = None  # the turn in which the talk key was pressed, while it is held
         self.turn = 0  # counts up whenever a spoken answer would mean something else
@@ -845,6 +847,14 @@ class Window(Adw.ApplicationWindow):
         self.log("timing", "You started to talk.")
         self._show_state()
 
+    def _left_out(self, difference):
+        """Somebody else talks. That can go on for long, so the log mentions it at most twice a minute."""
+        now = monotonic()
+        if self.left_out is None or now - self.left_out > 30:
+            self.left_out = now
+            self.log("timing", f"A voice {difference:.0f} dB quieter than yours was ignored. If that was you, "
+                               "talk louder or choose Everyone in the settings.")
+
     def _words(self, sound, turn=None):
         if sound:
             self.log("timing", f"You finished talking. {(len(sound) - 44) / 2 / RATE:.2f} s of sound.")
@@ -970,6 +980,7 @@ class Window(Adw.ApplicationWindow):
         settings = self.store.settings
         if self.scope == "screen" and not settings.whole_screen:
             self.stop("Whole-screen control was turned off")
+        self.recorder.margin = VOICES[settings.voices]
         if self.recorder.live and not settings.roles["speech"]:
             self._let_go()
             self.mic.set_active(False)

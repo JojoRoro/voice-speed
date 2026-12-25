@@ -31,6 +31,19 @@ class Recorder:
     def __init__(self, source=MICROPHONE, speakers=SPEAKERS):
         self._source, self._speakers = source, speakers
         self._pipeline = self._sink = self._ears = self._timer = None
+        self._margin = None
+        self.missed = lambda difference: None  # told when a voice was left out, and how many dB quieter it was
+
+    @property
+    def margin(self):
+        """Voices this many dB quieter than the user do not count while the microphone is left on. None hears all."""
+        return self._margin
+
+    @margin.setter
+    def margin(self, value):
+        self._margin = value
+        if self._ears:
+            self._ears.margin = value
 
     @property
     def live(self):
@@ -47,8 +60,8 @@ class Recorder:
         self._open(f"{self._source} ! {SOUND}")
 
     def listen(self, begins, ends, lost):
-        """Leave the microphone on. Calls begins() when a voice starts, ends(wav) after the last word and
-        lost(message) if the microphone goes away. Raises RuntimeError as well.
+        """Leave the microphone on. Calls begins() when a voice starts, ends(wav) after the last word,
+        ends(None) if it was somebody else after all, and lost(message) if the microphone goes away. Raises RuntimeError as well.
         """
         self._calls = begins, ends, lost
         self._echo = self._speakers is not None
@@ -65,7 +78,7 @@ class Recorder:
                 self._echo = False
         if not self._echo:
             self._open(plain)
-        self._ears = Ears()
+        self._ears = Ears(self._margin)
         self._timer = GLib.timeout_add(40, self._poll)
 
     def _open(self, description):
@@ -114,9 +127,12 @@ class Recorder:
             if news is True:
                 begins()
             else:
-                ends(wav(news))
+                ends(wav(news) if news else None)
             if self._timer != timer:  # switched off in the meantime
                 return False
+        if self._ears.missed is not None:
+            difference, self._ears.missed = self._ears.missed, None
+            self.missed(difference)
         if self._pipeline.get_bus().pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
             echo = self._echo
             self.cancel()

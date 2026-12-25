@@ -80,7 +80,7 @@ class StoreTests(unittest.TestCase):
         self.store.save()
         with open(self.path, encoding="utf-8") as file:
             good = json.load(file)
-        for text in ("", "[]", "{", json.dumps({**good, "mode": "never ask"}), json.dumps({**good, "whole_screen": 1}),
+        for text in ("", "[]", "{", json.dumps({**good, "mode": "never ask"}), json.dumps({**good, "voices": "some"}), json.dumps({**good, "whole_screen": 1}),
                      json.dumps({**good, "max_steps": 0}), json.dumps({**good, "max_steps": "9"}), json.dumps({**good, "new": 1}),
                      json.dumps({**good, "roles": {}}), json.dumps({**good, "providers": [{"name": "a", "url": "x", "id": "1"}]}),
                      json.dumps({**good, "roles": {**good["roles"], "actor": [{"provider": "gone", "model": "a"}]}}),

@@ -41,6 +41,8 @@ APPROVAL_MODES = (
      "The model can answer and describe what it sees. No input is possible."),
 )
 
+LISTEN_TO = (("all", "Everyone"), ("near", "Mainly me"), ("nearest", "Only me"))
+
 
 def provider_subtitle(provider, has_key):
     """Short subtitle for a provider row without ever revealing the key."""
@@ -1494,6 +1496,23 @@ class SettingsDialog(Adw.PreferencesDialog):
         screen_group.add(self._whole_screen_row)
         page.add(screen_group)
 
+        # Other people's voices
+        voice_group = Adw.PreferencesGroup(
+            title="Microphone",
+            description="For when you leave the microphone on. The first voice after that counts as you, and the app "
+                        "learns how loud you are.",
+        )
+        self._voices_row = Adw.ComboRow(
+            title="Listen to",
+            subtitle="Goes by loudness, not by who talks.",
+            model=Gtk.StringList.new([title for _, title in LISTEN_TO]),
+            selected=[key for key, _ in LISTEN_TO].index(self.store.settings.voices),
+            use_markup=False,
+        )
+        self._voices_row.connect("notify::selected", self._on_voices_changed)
+        voice_group.add(self._voices_row)
+        page.add(voice_group)
+
         # Pointer and typing speed
         pace_group = Adw.PreferencesGroup(
             title="Speed",
@@ -1584,6 +1603,10 @@ class SettingsDialog(Adw.PreferencesDialog):
         if self.store.settings.mode != mode:
             self.store.settings.mode = mode
             self._commit()
+
+    def _on_voices_changed(self, row, _param):
+        self.store.settings.voices = LISTEN_TO[row.get_selected()][0]
+        self._commit()
 
     def _on_whole_screen_toggled(self, switch, _param):
         if self._whole_screen_guard:

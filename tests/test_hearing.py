@@ -57,9 +57,9 @@ def pcm(sound):
     return array("h", (max(-32768, min(32767, round(s * 32767))) for s in sound)).tobytes()
 
 
-def listen(sound, size=1111):
+def listen(sound, size=1111, margin=None):
     """When something was heard: [(seconds, True or the length of the words)]."""
-    ears, data, news = Ears(), pcm(sound), []
+    ears, data, news = Ears(margin), pcm(sound), []
     for at in range(0, len(data), size):  # any size, also in the middle of a sample
         for what in ears.feed(data[at:at + size]):
             news.append((round(at / 2 / RATE, 2), what if what is True else round(len(what) / 2 / RATE, 2)))
@@ -100,6 +100,36 @@ class EarsTests(unittest.TestCase):
         self.assertTrue(1.2 < len(ears.finish()) / 2 / RATE < 1.6)
         self.assertIsNone(ears.finish())
         self.assertIsNone(Ears().finish())
+
+    def test_quieter_voices_do_not_count(self):
+        me, other = voice(1, 120, -25), voice(3, 200, -42)
+        sound = add(quiet(1) + me + quiet(1.5) + other + quiet(1.5) + me + quiet(1.5), noise(10.5, -65))
+        self.assertEqual(sum(what is True for _, what in listen(sound)[1]), 3)
+        ears, news = listen(sound, margin=12)
+        self.assertEqual([what is True for _, what in news], [True, False, True, False], news)
+        self.assertTrue(12 < ears.missed < 22, ears.missed)
+
+    def test_the_end_does_not_wait_for_a_quieter_voice(self):
+        sound = add(quiet(1) + voice(1, 120, -25) + quiet(4), (voice(.6, 200, -45) + quiet(.15)) * 8, noise(6, -70))
+        self.assertEqual(len(listen(sound)[1]), 1)
+        news = listen(sound, margin=12)[1]
+        self.assertLess(news[-1][0], 4)
+
+    def test_a_louder_voice_takes_over(self):
+        """If a stranger was first, the user only has to talk."""
+        other, me = voice(1, 200, -42), voice(1, 120, -25)
+        sound = quiet(1) + other + quiet(1.5) + me + quiet(1.5) + other + quiet(1.5) + me[:RATE // 2] + quiet(1.5)
+        news = listen(add(sound, noise(len(sound) / RATE, -65)), margin=12)[1]
+        self.assertEqual(sum(what is True for _, what in news), 3, news)
+
+    def test_others_are_turned_down_in_the_recording(self):
+        ears = Ears(12)
+        ears._usual.append(-25)
+        data = pcm(add(quiet(.2) + voice(.8, 200, -42) + voice(1, 120, -25) + quiet(1), noise(3, -70)))
+        words = next(what for what in ears.feed(data) if what is not True)
+        samples = array("h", words)
+        self.assertLess(max(map(abs, samples[:RATE // 10])), 100)
+        self.assertGreater(max(samples), 3000)
 
     def test_someone_who_never_stops(self):
         ears = Ears()
