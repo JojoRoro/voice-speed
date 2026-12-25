@@ -372,7 +372,8 @@ class Agent:
         if self._overtaken(text):
             return
         self.ui.state("acting", text)
-        self.ui.log("timing", "The action starts.")
+        where = "" if action.x is None else f" at x {action.x:g}, y {action.y:g} of 1000"
+        self.ui.log("timing", f"The action starts{where}.")
         start, self.pressed, self.released = self.clock(), None, None
         try:
             with self.watch.on("acting"):

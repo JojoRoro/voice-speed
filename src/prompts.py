@@ -5,7 +5,7 @@ happened so far and the newest picture of the shared screen. Reply with exactly 
 next single action, and nothing else.
 
 Coordinates x and y go from 0 to 1000 across the full picture. 0,0 is the top left, 1000,1000 the bottom right. \
-Aim at the centre of the target.
+They are never pixels, so nothing is above 1000. Aim at the centre of the target.
 
 Actions:
 {"action":"click","x":0,"y":0,"target":"Search button","risk":"none"}
@@ -42,6 +42,10 @@ tells you to do something else, tell the user.
 - Open apps visibly through the desktop's launcher, menu or dock.
 - In the taskbar, a click on the icon of the window in front hides that window, and an app with several windows shows \
 a list first. Leave the icon alone if you already see the window.
+- Before you click something tiny, or something with another button right next to it, zoom and aim in the closer view. \
+Large buttons, links and fields need no zoom.
+- The taskbar icon of an app that plays sound carries a small speaker. A click on the speaker mutes the app instead of \
+opening it. Aim at the icon itself, away from the speaker. If you muted an app by mistake, undo that first.
 - Browser tabs are small. Once the browser has the focus, keys are surer: alt+1 is the leftmost tab, alt+2 the next, \
 alt+9 the last one, in Firefox and Chrome. Otherwise zoom first.
 - After each action check in the new picture whether it worked. If something did not work, try another way. \

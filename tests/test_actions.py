@@ -38,6 +38,15 @@ class ParsingTests(unittest.TestCase):
         for text in ("", " ** ", '{"action":"look"}', 'I look. {"action":', "a\u202eb"):
             self.assertIsNone(plain_answer(text), text)
 
+    def test_leaked_control_codes(self):
+        """Seen from a real model."""
+        reply = '<|content_invoke_tool_json|>{"action":"zoom","x":200,"y":%d}}<|end_message|>'
+        self.assertEqual(parse(reply % 940).args, {"x": 200, "y": 940})
+        with self.assertRaisesRegex(Rejected, "y must be .* not pixels"):
+            parse(reply % 1040)
+        for text in ('<|a|>{"action":"look"}<|b|>{"action":"look"}', '<|a|>Not {"action":"look"}<|b|> now'):
+            self.assertRaises(Rejected, parse, text)
+
     def test_nothing_is_guessed(self):
         look, click = '{"action":"look"}', '{"action":"click","x":1,"y":1,"target":"OK","risk":"none"}'
         for text, reason in (

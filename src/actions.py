@@ -45,6 +45,7 @@ KEYS = {
 }
 
 
+CONTROL = re.compile(r"<\|\w{1,60}\|>")
 OBJECT = re.compile(r'\{\s*["}]')  # where a JSON object starts
 
 
@@ -106,6 +107,10 @@ def _read(text):
     before, after = text[:start.start()], text[end:]
     if OBJECT.search(after):
         raise Rejected("The reply has more than one JSON object.")
+    # Control codes of the model's own format sometimes leak out around the object, with a brace of that format.
+    if CONTROL.search(after):
+        after = re.sub(r"^\s*\}", "", after)
+    before, after = CONTROL.sub(" ", before), CONTROL.sub(" ", after)
     before, after = re.sub(r"```(json)?\s*$", "", before).strip(), re.sub(r"^\s*```", "", after).strip()
     if before and after:
         raise Rejected("The reply has text on both sides of the JSON object.")
@@ -175,7 +180,7 @@ def _number(value, low, high):
 def _check(kind, name, value):
     if name in ("x", "y", "to_x", "to_y"):
         if not _number(value, 0, 1000):
-            raise Rejected(f"{name} must be a number from 0 to 1000.")
+            raise Rejected(f"{name} must be a number from 0 to 1000, not pixels.")
     elif name == "target":
         if not isinstance(value, str) or not 0 < len(value.strip()) <= 120 or not value.isprintable():
             raise Rejected("target must be a short description.")

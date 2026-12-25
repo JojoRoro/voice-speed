@@ -513,12 +513,33 @@ class ModelTests(unittest.TestCase):
     def test_bad_replies(self):
         for chunk in (b"data:{broken\n", b"data:[]\n", b"data:\xff\n", event({"oops": 1}),
                       b'data: {"choices":[null]}\n', b"data: " + b"[" * 1500 + b"\n"):
-            self.rejected(chunk + DONE)
+            self.one.responses, self.one.calls[:] = [chunk + DONE] * 3, []
+            self.two.responses, self.two.calls[:] = [chunk + DONE] * 3, []
+            with self.assertRaisesRegex(ModelError, "First.*Second.*could not read. It said") as caught:
+                self.ask()
+            self.assertFalse(caught.exception.retry)
+            self.assertEqual((len(self.one.calls), len(self.two.calls)), (3, 3))
+        self.two.calls.clear()
         self.rejected(event("no", "content_filter"), "refused")
         self.rejected(event(refusal="no"), "refused")
         self.rejected(event("part", "length"), "cut off")
-        self.rejected(["wrong shape"])
         self.rejected({"choices": [{"message": {"content": "no", "refusal": "no"}}]}, "refused")
+
+    def test_a_garbled_reply_is_asked_for_again(self):
+        logged = []
+        self.client.report = lambda role, text: logged.append(text)
+        self.one.responses.extend([event(tool_calls=[{"function": {"name": "json"}}], reasoning="hm") + DONE, DONE, OK])
+        reply = self.ask()
+        self.assertEqual((reply.text, reply.backup, self.two.calls), ("hello", False, []))
+        failed = [text for text in logged if text.startswith("failed")]
+        self.assertIn("tried to call a tool", failed[0])
+        self.assertIn("reply was empty", failed[1])
+        # Then the backup has its turn, and the first model is not left out next time.
+        self.one.responses.extend([b"data:sample-secret {\n" + DONE] * 3 + [OK])
+        self.two.responses.append(OK)
+        self.assertTrue(self.ask().backup)
+        self.assertIn("It said: “[removed] {”", logged[-3])
+        self.assertFalse(self.ask().backup)
 
     def test_reasoning(self):
         self.one.responses.extend([

@@ -23,13 +23,15 @@ import reasoning
 from store import Choice, Provider
 
 LIST_HEADERS, FIRST_TOKEN, OVERALL, BETWEEN = 15, 90, 180, 30
+AGAIN = 2  # how often a model may repeat a reply that made no sense
 LINE, TEXT, OVERHEAD, MODELS = 65536, 32768, 1024 * 1024, 8 * 1024 * 1024
 
 
 class ModelError(Exception):
-    def __init__(self, message, retry=False, status=None):
+    def __init__(self, message, retry=False, status=None, garbled=False):
         super().__init__(message)
         self.retry = retry
+        self.garbled = garbled  # the server works, but this one reply made no sense
         self.status = status
 
 
@@ -74,7 +76,7 @@ def _live(entry, path):
 
 
 def _invalid():
-    return ModelError("The server sent a reply I could not read.")
+    return ModelError("The server sent a reply I could not read.", garbled=True)
 
 
 def _limit(size, maximum):
@@ -179,7 +181,25 @@ async def _events(stream, plain):
 
 
 async def _read_chat(stream, key, first, trip, plain):
+    try:
+        return await _read_reply(stream, key, first, trip, plain)
+    except ModelError as error:
+        if not error.garbled or not trip.payload:
+            raise
+        text = bytes(trip.payload).decode("utf-8", "replace")
+        if key:
+            text = text.replace(key, "[removed]")
+        raise ModelError(f"{error} It said: “{_start(text)}”", garbled=True) from None
+
+
+def _start(text):
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text if len(text) <= 200 else text[:200] + "…"
+
+
+async def _read_reply(stream, key, first, trip, plain):
     parts = []
+    called = False
     size = wire = 0
     reasoned = finished = False
     cost = delay = None
@@ -192,6 +212,7 @@ async def _read_chat(stream, key, first, trip, plain):
         if streaming and not payload:
             _limit(wire - size, OVERHEAD)
             continue
+        trip.payload = payload  # for the log, in case it cannot be read
         event = _json(payload)
         if "error" in event:
             raise _server_error(event, key)
@@ -224,6 +245,7 @@ async def _read_chat(stream, key, first, trip, plain):
             delta = _object({} if delta is None and finish else delta)
             if delta.get("refusal"):
                 raise ModelError("The model refused this request.")
+            called = called or bool(delta.get("tool_calls"))
             thinking = delta.get("reasoning") or delta.get("reasoning_content")
             if thinking:
                 reasoned = True
@@ -244,8 +266,10 @@ async def _read_chat(stream, key, first, trip, plain):
     if text.startswith("<think>"):
         reasoned = True
         text = text.partition("</think>")[2].strip()
+    trip.payload = b""
     if not text:
-        raise _invalid()
+        raise ModelError("The model tried to call a tool instead of writing a reply." if called else
+                         "The model's reply was empty.", garbled=True)
     return text, cost, delay, reasoned, streaming
 
 
@@ -255,6 +279,7 @@ class Trip:
     def __init__(self, clock=time.monotonic, report=lambda text: None):
         self.clock, self.report = clock, report
         self.start, self.marks, self.extra = None, {}, ""
+        self.payload = b""  # the part of the reply that is being read
 
     def sent(self, text):
         self.start, self.marks, self.extra = self.clock(), {}, ""
@@ -463,7 +488,7 @@ class Client:
     async def _try_choices(self, role, attempt):
         if not self.store.settings.roles[role]:
             raise ModelError("No model is set up for this job.")
-        seen, tried = set(), []
+        seen, tried, garbled = set(), [], {}
         last = ModelError("No model could be used.")
         # With nothing else left, waiting out a cooldown would only delay the user.
         resting = all(self._resting(c, p) for c, p, _ in self._choices(role) if self._usable(role, c, p))
@@ -481,7 +506,9 @@ class Client:
                 continue
             if not self._usable(role, choice, provider):
                 continue
-            tried.append(f"{provider.name} ({choice.model})")
+            name = f"{provider.name} ({choice.model})"
+            if name not in tried:
+                tried.append(name)
             self.on_active(role, provider, choice.model)
             trip = Trip(self.clock, lambda text: self.report(role, text))
             try:
@@ -495,6 +522,11 @@ class Client:
             except ModelError as error:
                 last = error
                 trip.ended("failed", str(error))
+                if error.garbled:  # ask again, then go on with the next model
+                    garbled[identity] = garbled.get(identity, 0) + 1
+                    if garbled[identity] <= AGAIN:
+                        seen.discard(identity)
+                    continue
                 if not error.retry:
                     break
                 self.cooldown[identity] = self.clock() + 60

@@ -687,7 +687,7 @@ class TimeTests(unittest.TestCase):
         world.agent.client = types.SimpleNamespace(ask=slow)
         world.run()
         first, starts, took, second = world.logged("timing")
-        self.assertEqual((first, starts), ("Step 1 begins.", "The action starts."))
+        self.assertEqual((first, starts), ("Step 1 begins.", "The action starts at x 300, y 400 of 1000."))
         pattern = r"It took ([\d.]+) s: ([\d.]+) s before the input, 0\.12 s input, ([\d.]+) s watching the screen\."
         total, before, after = (float(n) for n in re.fullmatch(pattern, took).groups())
         self.assertAlmostEqual(total, before + .12 + after, delta=.02)
