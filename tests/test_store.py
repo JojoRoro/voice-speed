@@ -6,7 +6,7 @@ import unittest
 
 import address
 from address import HERE, INTERNET, PRIVATE
-from store import Choice, Provider, Store, Vault
+from store import Choice, Provider, Rules, Store, Vault
 
 
 class MemoryVault(Vault):
@@ -102,7 +102,7 @@ class StoreTests(unittest.TestCase):
         with open(self.path, encoding="utf-8") as file:
             newer = json.load(file)
         choice = {"provider": provider.id, "model": "ear", "reasoning": "lowest"}
-        newer |= {"mode": "telepathy", "voices": "whisper", "pointer_speed": 99999, "rules": [{"name": "a", "on": True}]}
+        newer |= {"mode": "telepathy", "voices": "whisper", "pointer_speed": 99999, "hats": [{"name": "a", "on": True}]}
         newer["roles"] |= {"future": [choice], "judge": [{**choice, "reasoning": "extreme", "more": 1}],
                            "planner": [{**choice, "provider": "gone"}]}
         newer["remote_backup"]["future"] = True
@@ -114,15 +114,25 @@ class StoreTests(unittest.TestCase):
         settings = store.settings
         self.assertEqual((settings.mode, settings.voices, settings.pointer_speed), ("supervised", "near", 5000))
         self.assertEqual(settings.roles, {"actor": [Choice(provider.id, "seer")], "judge": [Choice(provider.id, "ear")],
-                                          "planner": [], "speech": []})
+                                          "planner": [], "speech": [], "listener": [], "speakers": []})
         settings.max_steps = 9
         store.save()
         with open(self.path, encoding="utf-8") as file:
             saved = json.load(file)
-        self.assertEqual((saved["max_steps"], saved["rules"]), (9, newer["rules"]))
+        self.assertEqual((saved["max_steps"], saved["hats"]), (9, newer["hats"]))
         self.assertEqual((saved["roles"]["future"], saved["remote_backup"]["future"]), ([choice], True))
         store.save()  # again, because saving must not use anything up
         self.assertEqual(Store(self.path, self.vault).settings, settings)
+
+    def test_instructions(self):
+        settings = self.store.settings
+        settings.rules = [Rules("House", "Use Firefox"), Rules("Room", "Be quick", where="workspace"), Rules("Off", "Never", False),
+                          Rules("Empty", " ")]
+        self.store.save()
+        again = Store(self.path, self.vault).settings
+        self.assertEqual(again, settings)
+        self.assertEqual(again.instructions("screen"), "House:\nUse Firefox")
+        self.assertEqual(again.instructions("workspace"), "House:\nUse Firefox\n\nRoom:\nBe quick")
 
     def test_files_from_an_older_version(self):
         self.store.save()

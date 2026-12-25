@@ -124,6 +124,8 @@ class Eyes:
         self.pointer = None  # position from 0 to 1000, or None when it is elsewhere
         self._fd, self._node = fd, node
         self._on_picture, self._on_pointer, self._on_error = on_picture, on_pointer, on_error
+        self.on_resize = lambda width, height: None  # told the new logical size, when a workspace changes its size
+        self._shape = None  # of the newest frame, in pixels
         self._pipeline = self._timer = self._picture = None
         self._sample = None  # newest frame, set by GStreamer's thread
         self._spot = None  # newest pointer position in pixels, also set there
@@ -186,7 +188,12 @@ class Eyes:
             self._fail("The shared picture ended.")
             return False
         spot, size = self._spot, self._sample.get_caps().get_structure(0)
-        pointer = spot and (spot[0] / size.get_value("width") * 1000, spot[1] / size.get_value("height") * 1000)
+        shape = size.get_value("width"), size.get_value("height")
+        if self._shape and self.size and shape != self._shape:
+            self.size = tuple(round(old * new / before) for old, new, before in zip(self.size, shape, self._shape))
+            self.on_resize(*self.size)
+        self._shape = shape
+        pointer = spot and (spot[0] / shape[0] * 1000, spot[1] / shape[1] * 1000)
         if pointer != self.pointer:
             self.pointer = pointer
             self._on_pointer(pointer)

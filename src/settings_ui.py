@@ -10,7 +10,7 @@ from gi.repository import Adw, Gio, GObject, Gtk, Pango
 
 import address
 import reasoning
-from store import Choice, LIMITS, Provider, ROLES
+from store import Choice, LIMITS, Provider, ROLES, Rules, VOICE_ROLES, WHERE
 import tasks
 
 ROLE_INFO = {
@@ -18,6 +18,9 @@ ROLE_INFO = {
     "planner": ("Planner", "Optional. Helps when the main model gets stuck.", True),
     "judge": ("Judge", "Optional but recommended. Checks progress, risk and whether the task is done.", True),
     "speech": ("Speech", "Optional. Turns your voice into text. Always separate from the main model.", False),
+    "listener": ("Conference listener", "Optional. Reads what people say in a conference and decides what to do. A fast, "
+                 "cheap model without pictures is best. The main model does it if you choose none.", False),
+    "speakers": ("Conference speech", "For conferences. Turns speech into text and tells people apart.", False),
 }
 
 PROVIDER_PRESETS = (
@@ -40,6 +43,8 @@ APPROVAL_MODES = (
     ("look", "Look only",
      "The model can answer and describe what it sees. No input is possible."),
 )
+
+HELP_CHOICES = (("asked", "When somebody asks it"), ("useful", "Also when it can help"))
 
 LISTEN_TO = (("all", "Everyone"), ("near", "Mainly me"), ("nearest", "Only me"))
 
@@ -77,7 +82,7 @@ def choice_subtitle(index, provider, choice, role):
     rank = "Preferred" if index == 0 else f"Backup {index}"
     parts = [rank, f"{provider.name} ({provider.address.where})"]
     level = reasoning.summary(choice.reasoning, provider.openrouter)
-    if level and ROLE_INFO[role][2]:
+    if level and role not in VOICE_ROLES:
         parts.append(level)
     return " · ".join(parts)
 
@@ -185,7 +190,9 @@ def check_status(ok):
 def test_notice_text(role, provider):
     """Plain-language notice shown before running a provider test."""
     where = provider.address.where
-    if role == "speech":
+    if role == "listener":
+        return f"Testing sends one short sentence to {provider.name} ({where})."
+    if role in VOICE_ROLES:
         return (f"Testing sends a short built-in test sound to {provider.name} ({where}). "
                 "No screenshots or microphone audio are sent, and audio is never saved.")
     return (f"Testing sends a small built-in test picture to {provider.name} ({where}). "
@@ -360,7 +367,7 @@ class _ModelItem(GObject.Object):
 class SettingsDialog(Adw.PreferencesDialog):
     """Settings window with Models and Control pages. Saves immediately on change."""
 
-    def __init__(self, store, client, changed):
+    def __init__(self, store, client, changed, page=None):
         super().__init__(title="Settings", content_width=640, content_height=720)
         self.store = store
         self.client = client
@@ -382,6 +389,10 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._control_page = self._build_control_page()
         self.add(self._models_page)
         self.add(self._control_page)
+        self.add(self._build_instructions_page())
+        self.add(self._build_conference_page())
+        if page:
+            self.set_visible_page_name(page)
 
         self.refresh_models_page()
         if getattr(self.store, "problem", None):
@@ -1068,7 +1079,7 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         top_group.add(provider_row)
         top_group.add(model_entry)
-        if visual:
+        if role not in VOICE_ROLES:
             top_group.add(reasoning_row)
         outer.append(top_group)
 
@@ -1248,7 +1259,8 @@ class SettingsDialog(Adw.PreferencesDialog):
                     key = await self.store.key(provider)
                     if not scope.alive or seq != state["load_seq"]:
                         return
-                    items = await self.client.list_models(provider, key=key, speech=not visual)
+                    items = await self.client.list_models(provider, key=key, speech=role in VOICE_ROLES,
+                                                          speakers=role == "speakers")
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
@@ -1291,7 +1303,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             choice = Choice(
                 provider=provider.id,
                 model=model_id,
-                reasoning=reasoning_row.level if visual else "default",
+                reasoning=reasoning_row.level if role not in VOICE_ROLES else "default",
             )
             choices = self.store.settings.roles[role]
             place = next((i for i, c in enumerate(choices) if c is editing), len(choices))
@@ -1574,6 +1586,154 @@ class SettingsDialog(Adw.PreferencesDialog):
         page.add(limits_group)
 
         return page
+
+    # ── Page 3: Instructions ────────────────────────────────────────────────
+
+    def _build_instructions_page(self):
+        page = Adw.PreferencesPage(name="instructions", title="Instructions", icon_name="view-list-symbolic")
+        self._rules_group = Adw.PreferencesGroup(
+            title="Instructions",
+            description="What the agent should know or always do, such as which browser to use. Turn sets on and off "
+                        "here or in the main window. They never replace your approval.",
+        )
+        self._rules_group.set_header_suffix(self._make_header_button(
+            "Add", "list-add-symbolic", "Add instructions", lambda *_: self._open_rules()))
+        self._rules_rows = []
+        page.add(self._rules_group)
+        self._refresh_rules()
+        return page
+
+    def _refresh_rules(self):
+        for row in self._rules_rows:
+            self._rules_group.remove(row)
+        self._rules_rows.clear()
+        for rules in self.store.settings.rules:
+            row = Adw.ActionRow(title=rules.name, subtitle=" ".join(rules.text.split()), subtitle_lines=2,
+                                use_markup=False, activatable=True)
+            switch = Gtk.Switch(active=rules.on, valign=Gtk.Align.CENTER)
+            _label_widget(switch, f"Use {rules.name}")
+            switch.connect("notify::active", self._on_rules_switched, rules)
+            if rules.where == "workspace":
+                row.add_suffix(Gtk.Label(label="Workspace", css_classes=["caption", "dim-label"]))
+            row.add_suffix(switch)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", css_classes=["dim-label"]))
+            row.connect("activated", lambda _r, entry=rules: self._open_rules(entry))
+            self._rules_group.add(row)
+            self._rules_rows.append(row)
+        if not self._rules_rows:
+            row = Adw.ActionRow(title="No instructions yet", activatable=True, use_markup=False,
+                                subtitle="For example: “Always use Firefox. Answer in German.”")
+            row.connect("activated", lambda *_: self._open_rules())
+            self._rules_group.add(row)
+            self._rules_rows.append(row)
+
+    def _on_rules_switched(self, switch, _param, rules):
+        rules.on = switch.get_active()
+        self._commit()
+
+    def _open_rules(self, editing=None):
+        name = Adw.EntryRow(title="Name", text=editing.name if editing else "", use_markup=False)
+        where = Adw.ComboRow(title="Use", model=Gtk.StringList.new(["Everywhere", "Only in the workspace"]),
+                             selected=WHERE.index(editing.where) if editing else 0, use_markup=False)
+        text = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, top_margin=10, bottom_margin=10, left_margin=12,
+                            right_margin=12)
+        _label_widget(text, "Instructions")
+        text.get_buffer().set_text(editing.text if editing else "")
+        group = Adw.PreferencesGroup()
+        group.add(name)
+        group.add(where)
+        frame = Gtk.ScrolledWindow(child=text, min_content_height=240, css_classes=["card"])
+        words = Adw.PreferencesGroup(title="Instructions", description="They go to your models with every request.")
+        words.add(frame)
+        pref = Adw.PreferencesPage()
+        pref.add(group)
+        pref.add(words)
+
+        save = Gtk.Button(label="Save", css_classes=["suggested-action"])
+        header = Adw.HeaderBar()
+        header.pack_end(save)
+        view = Adw.ToolbarView(content=pref)
+        view.add_top_bar(header)
+        page = Adw.NavigationPage(title="Change instructions" if editing else "Add instructions", child=view)
+
+        def written():
+            buffer = text.get_buffer()
+            return buffer.get_text(*buffer.get_bounds(), False).strip()
+
+        def update(*_):
+            save.set_sensitive(bool(name.get_text().strip() and written()))
+
+        def on_save(*_):
+            values = name.get_text().strip()[:60], written()[:8000], WHERE[where.get_selected()]
+            if editing:
+                editing.name, editing.text, editing.where = values
+            else:
+                self.store.settings.rules.append(Rules(values[0], values[1], where=values[2]))
+            done()
+
+        def on_remove(*_):
+            self.store.settings.rules = [rules for rules in self.store.settings.rules if rules is not editing]
+            done()
+
+        def done():
+            self._commit()
+            self._refresh_rules()
+            self.pop_subpage()
+
+        if editing:
+            remove = Gtk.Button(label="Remove", css_classes=["destructive-action"], halign=Gtk.Align.START)
+            remove.connect("clicked", on_remove)
+            last = Adw.PreferencesGroup()
+            last.add(remove)
+            pref.add(last)
+        name.connect("changed", update)
+        text.get_buffer().connect("changed", update)
+        save.connect("clicked", on_save)
+        update()
+        page._name, page._text, page._where, page._save = name, text, where, save
+        self.push_subpage(page)
+        return page
+
+    # ── Page 4: Conference ──────────────────────────────────────────────────
+
+    def _build_conference_page(self):
+        settings = self.store.settings
+        page = Adw.PreferencesPage(name="conference", title="Conference", icon_name="system-users-symbolic")
+        group = Adw.PreferencesGroup(
+            title="Conference assistant",
+            description="It needs a “Conference speech” model under Models. You choose who may give tasks in the "
+                        "conference itself.")
+        called = Adw.EntryRow(title="What people call it", text=settings.called, show_apply_button=True, use_markup=False)
+        called.connect("apply", self._on_called)
+        self._help_row = Adw.ComboRow(
+            title="Does something", model=Gtk.StringList.new([title for _, title in HELP_CHOICES]),
+            selected=[key for key, _ in HELP_CHOICES].index(settings.help), use_markup=False)
+        self._help_row.connect("notify::selected", self._on_help_changed)
+        self._sound_row = Adw.SwitchRow(
+            title="Also hear this computer", active=settings.computer_sound, use_markup=False,
+            subtitle="For calls: people on the other side count too. So does any video that plays.")
+        self._sound_row.connect("notify::active", self._on_sound_changed)
+        for row in (called, self._help_row, self._sound_row):
+            group.add(row)
+        page.add(group)
+        limits = Adw.PreferencesGroup(title="Limit")
+        limits.add(self._make_spin_row(
+            "max_talk_usd", "Cost of listening (USD)", "For one conference, without the tasks. Then you are asked.",
+            step=0.5, page_step=5, digits=2))
+        page.add(limits)
+        return page
+
+    def _on_called(self, row):
+        self.store.settings.called = " ".join(row.get_text().split())[:40] or "Computer"
+        self._commit()
+
+    def _on_help_changed(self, row, _param):
+        self.store.settings.help = HELP_CHOICES[row.get_selected()][0]
+        self._commit()
+
+    def _on_sound_changed(self, row, _param):
+        self.store.settings.computer_sound = row.get_active()
+        self._commit()
 
     def _make_spin_row(self, field, title, subtitle, *, step, page_step, digits):
         low, high = LIMITS[field]

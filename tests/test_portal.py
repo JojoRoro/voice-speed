@@ -107,14 +107,14 @@ class PortalTests(unittest.TestCase):
         return session, unlocked, timer.call_args.args[1]
 
     def share(self, scope, sources, devices=3):
-        interface = p.REMOTE if scope == "screen" else p.SCREENCAST
+        interface = p.SCREENCAST if scope == "window" else p.REMOTE
         if scope == "screen":
             lock, unlocked, _ = self.watch_lock()
             self.lock_state(lock, False)
             unlocked.assert_called_once_with()
         self.portal.share(scope, self.ready)
         self.respond(interface, "CreateSession", "(a{sv})")
-        if scope == "screen":
+        if scope != "window":
             _, options = self.respond(p.REMOTE, "SelectDevices", "(oa{sv})")
             self.assertEqual(options["types"], 3)
         session, options = self.respond(p.SCREENCAST, "SelectSources", "(oa{sv})")
@@ -133,6 +133,21 @@ class PortalTests(unittest.TestCase):
         self.assertIsNone(self.portal.input_session)
         self.assertEqual(self.bus.sent, [(p.SCREENCAST, method) for method in
                          ("CreateSession", "SelectSources", "Start", "OpenPipeWireRemote")])
+
+    def test_the_workspace_has_its_own_connection(self):
+        room = self.bus = FakeBus()
+        room.connect, room.disconnect, room.close = Mock(return_value=7), Mock(), Mock()
+        with patch.object(p.Gio, "bus_get_sync", side_effect=AssertionError):
+            self.portal = p.Portal(self.error, self.stop, connection=room)
+        self.addCleanup(self.portal.close)
+        session = self.share("workspace", [1])
+        room.opened()
+        self.ready.assert_called_once()
+        self.assertEqual(self.portal.input_session, session)
+        room.connect.call_args.args[1]()  # its window was closed
+        self.stop.assert_called_once_with("The workspace was closed")
+        self.portal.close()
+        room.close.assert_called_once()
 
     def test_shortcut_halts_pending_open(self):
         shortcut = self.bind()

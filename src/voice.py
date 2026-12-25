@@ -32,6 +32,7 @@ class Recorder:
         self._source, self._speakers = source, speakers
         self._pipeline = self._sink = self._ears = self._timer = None
         self._margin = None
+        self.computer = False  # also hear what this computer plays. Counts from the next time the microphone is opened
         self.missed = lambda difference: None  # told when a voice was left out, and how many dB quieter it was
 
     @property
@@ -49,6 +50,11 @@ class Recorder:
     def live(self):
         """The microphone is on."""
         return self._pipeline is not None
+
+    @property
+    def hears_computer(self):
+        """What the computer plays is in the recordings too."""
+        return self.live and self.computer and self._echo
 
     @property
     def speaking(self):
@@ -69,8 +75,12 @@ class Recorder:
         plain = f"{self._source} ! {CLEAN}"
         if self._echo:
             try:
-                self._open(f"{self._speakers} ! {SOUND} ! webrtcechoprobe name=speakers ! "
-                           f"fakesink name=played sync=false async=false {plain} ! {ECHO}")
+                played = f"{self._speakers} ! {SOUND} ! webrtcechoprobe name=speakers"
+                if self.computer:  # without the echo, but with the original
+                    self._open(f"{played} ! tee name=both ! queue ! fakesink name=played sync=false async=false "
+                               f"both. ! queue ! mix. {plain} ! {ECHO} ! mix. audiomixer name=mix ! {SOUND}")
+                else:
+                    self._open(f"{played} ! fakesink name=played sync=false async=false {plain} ! {ECHO}")
             except RuntimeError:
                 self._echo = False
         if not self._echo:

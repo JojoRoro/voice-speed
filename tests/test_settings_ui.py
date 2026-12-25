@@ -66,9 +66,9 @@ class FakeClient:
         self.list_calls = []
         self.test_calls = []
 
-    async def list_models(self, provider, key=None, speech=False):
+    async def list_models(self, provider, key=None, speech=False, speakers=False):
         self.list_calls.append((provider.id, key))
-        self.speech = speech
+        self.speech, self.speakers = speech, speakers
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.fail_list:
@@ -400,6 +400,57 @@ class SettingsDialogWidgetTests(unittest.TestCase):
         self._pump(120)
         self.assertFalse(dialog._scope.alive)
         self.assertEqual(dialog._subpage_scopes, [])
+
+    def test_instructions_are_written_switched_and_removed(self):
+        dialog = settings_ui.SettingsDialog(self.store, self.client, lambda: setattr(self, "changes", self.changes + 1),
+                                            "instructions")
+        self.addCleanup(dialog._on_closed)
+        self.assertEqual(dialog.get_visible_page_name(), "instructions")
+        self.assertEqual([row.get_title() for row in dialog._rules_rows], ["No instructions yet"])
+        page = dialog._open_rules()
+        page._name.set_text(" Mail ")
+        self.assertFalse(page._save.get_sensitive())  # there is no text yet
+        page._text.get_buffer().set_text("Write in German.\nNever send.\n")
+        page._where.set_selected(1)
+        page._save.emit("clicked")
+        mail, = self.store.settings.rules
+        self.assertEqual((mail.name, mail.text, mail.on, mail.where),
+                         ("Mail", "Write in German.\nNever send.", True, "workspace"))
+        row, = dialog._rules_rows
+        self.assertEqual((row.get_title(), row.get_subtitle()), ("Mail", "Write in German. Never send."))
+        self._find(row, lambda w: isinstance(w, Gtk.Switch)).set_active(False)
+        self.assertEqual((mail.on, self.changes), (False, 2))
+        self.assertFalse(Store(self.store.path, self.vault).settings.rules[0].on)  # it is on the disk too
+
+        page = dialog._open_rules(mail)
+        page._where.set_selected(0)
+        page._save.emit("clicked")
+        self.assertEqual((len(self.store.settings.rules), mail.where, mail.on), (1, "always", False))
+        page = dialog._open_rules(mail)
+        self._find(page, lambda w: isinstance(w, Gtk.Button) and w.get_label() == "Remove").emit("clicked")
+        self.assertEqual(self.store.settings.rules, [])
+
+    def test_conference_page(self):
+        dialog = settings_ui.SettingsDialog(self.store, self.client, lambda: None, "conference")
+        self.addCleanup(dialog._on_closed)
+        self.assertEqual((dialog.get_visible_page_name(), dialog._sound_row.get_active()), ("conference", False))
+        dialog._sound_row.set_active(True)
+        dialog._help_row.set_selected(1)
+        name = self._find(dialog.get_visible_page(), lambda w: isinstance(w, Adw.EntryRow))
+        for text, saved in (("  Jarvis  two ", "Jarvis two"), (" ", "Computer")):
+            name.set_text(text)
+            name.emit("apply")
+            self.assertEqual(self.store.settings.called, saved)
+        self.assertEqual((self.store.settings.computer_sound, self.store.settings.help), (True, "useful"))
+
+    def test_only_models_that_tell_people_apart_are_offered_for_conferences(self):
+        self.store.settings.providers = [Provider("Server", "https://openrouter.ai/api/v1", "p1")]
+        dialog = settings_ui.SettingsDialog(self.store, self.client, lambda: None)
+        self.addCleanup(dialog._on_closed)
+        for role, wanted in (("speakers", (True, True)), ("speech", (True, False)), ("listener", (False, False))):
+            dialog._open_add_model(role)
+            self._pump(30)
+            self.assertEqual((self.client.speech, self.client.speakers), wanted, role)
 
     def _reasoning_page(self, models, provider="https://openrouter.ai/api/v1", choice=None):
         self.store.settings.providers = [Provider("Server", provider, "p1")]

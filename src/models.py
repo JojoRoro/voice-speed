@@ -20,7 +20,7 @@ from gi.repository import Gdk, Gio, GLib, Soup
 import actions
 import address
 import reasoning
-from store import Choice, Provider
+from store import Choice, Provider, VOICE_ROLES
 
 LIST_HEADERS, FIRST_TOKEN, OVERALL, BETWEEN = 15, 90, 180, 30
 AGAIN = 2  # how often a model may repeat a reply that made no sense
@@ -56,6 +56,15 @@ class ModelInfo:
 
 
 @dataclass
+class Piece:
+    """A part of a recording that one person said. The speaker is the server's own name, only good for this recording."""
+    start: float
+    end: float
+    speaker: str | None
+    text: str
+
+
+@dataclass
 class Check:
     label: str
     ok: bool | None
@@ -73,6 +82,13 @@ def _live(entry, path):
     """False for models that only take batches, which are answered hours later."""
     paths = entry.get("endpoints")
     return not isinstance(paths, list) or any(isinstance(p, str) and p.endswith(path) for p in paths)
+
+
+def _tells_speakers(entry):
+    """OpenRouter lists the options of each speech model."""
+    kinds = entry.get("output_modalities")
+    return isinstance(kinds, list) and any(
+        isinstance(kind, dict) and "diarize" in (kind.get("supported_parameters") or {}) for kind in kinds)
 
 
 def _invalid():
@@ -273,6 +289,42 @@ async def _read_reply(stream, key, first, trip, plain):
     return text, cost, delay, reasoned, streaming
 
 
+def _seconds(value):
+    if type(value) not in (int, float) or not 0 <= value < math.inf:
+        raise _invalid()
+    return float(value)
+
+
+def _pieces(data):
+    """Who said what, from the formats that servers use: labels on whole segments, or only on single words."""
+    def read(entries, name):
+        for entry in entries or ():
+            text = _string(_object(entry).get(name) or "")
+            who = entry.get("speaker", entry.get("speaker_id"))
+            if type(who) not in (str, int, type(None)):
+                raise _invalid()
+            if text.strip():
+                yield Piece(_seconds(entry.get("start")), _seconds(entry.get("end")), None if who is None else str(who), text)
+
+    segments, words = data.get("segments"), data.get("words")
+    if not all(isinstance(part, (list, type(None))) for part in (segments, words)):
+        raise _invalid()
+    words = list(read(words, "word"))
+    if any(word.speaker is not None for word in words):  # more exact, a segment can have two speakers
+        result = []
+        for word in words:
+            if result and result[-1].speaker == word.speaker and word.start - result[-1].end < 1.5:
+                result[-1].text += " " + word.text.strip()
+                result[-1].end = max(result[-1].end, word.end)
+            else:
+                result.append(replace(word, text=word.text.strip()))
+        return result
+    result = list(read(segments, "text"))
+    for piece in result:
+        piece.text = piece.text.strip()
+    return result
+
+
 class Trip:
     """When one request was sent and what came back when. The log shows it."""
 
@@ -388,9 +440,12 @@ class Client:
                 raise _invalid() from None
             raise ModelError("Could not connect to the server or the connection was lost.", retry=True) from None
 
-    async def list_models(self, provider, key=None, speech=False, trip=None):
+    async def list_models(self, provider, key=None, speech=False, trip=None, speakers=False):
+        """`speakers`: only speech models that can tell people apart, where the server says so."""
         # OpenRouter lists speech models only when asked for them.
         path = "/models?output_modalities=transcription" if speech and provider.openrouter else "/models"
+        if speakers and provider.openrouter:
+            path = "/audio/transcriptions/models"
         async with self._request(replace(provider), path, key=key, trip=trip) as (stream, secret, *_):
             data = await _body(stream, MODELS)
         if "error" in data:
@@ -400,6 +455,8 @@ class Client:
         result = []
         for entry in data["data"]:
             model = _string(_object(entry).get("id"))
+            if speakers and provider.openrouter and not _tells_speakers(entry):
+                continue
             if provider.openrouter and not _live(entry, "/audio/transcriptions" if speech else "/chat/completions"):
                 continue
             name = _string(entry.get("name") or model)
@@ -450,6 +507,29 @@ class Client:
         _limit(len(text.encode()), TEXT)
         return text.strip()
 
+    async def _talk(self, provider, choice, wav, still=lambda: True, trip=None):
+        """Like _speech, but says who said what. Returns (pieces, cost or None)."""
+        body = Soup.Multipart.new("multipart/form-data")
+        body.append_form_string("model", choice.model)
+        if "diarize" in choice.model:  # OpenAI's own way
+            body.append_form_string("response_format", "diarized_json")
+            body.append_form_string("chunking_strategy", "auto")
+        else:
+            body.append_form_string("response_format", "verbose_json")
+            body.append_form_string("diarize", "true")
+        body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
+        async with self._request(provider, "/audio/transcriptions", body, still=still, trip=trip) as (stream, key, *_):
+            data = await _body(stream, OVERHEAD)  # every word has its times
+        if "error" in data:
+            raise _server_error(data, key)
+        pieces = _pieces(data)
+        if not pieces and (text := _string(data.get("text") or "").strip()):
+            pieces = [Piece(0.0, 0.0, None, text)]
+        _limit(sum(len(piece.text.encode()) for piece in pieces), TEXT)
+        price = _object(data.get("usage") or {}).get("cost")
+        cost = float(price) if type(price) in (int, float) and 0 <= price < math.inf else None
+        return pieces, 0.0 if provider.address.where == address.HERE else cost
+
     async def ask(self, role, build):
         async def attempt(provider, choice, backup, still, trip):
             level = await self._level(provider, choice, trip)
@@ -463,6 +543,11 @@ class Client:
     async def transcribe(self, wav):
         return await self._try_choices("speech", lambda p, c, backup, still, trip:
                                        self._speech(p, c, wav, still=still, trip=trip))
+
+    async def talk(self, wav):
+        """Who said what in this recording: (pieces, cost or None)."""
+        return await self._try_choices("speakers", lambda p, c, backup, still, trip:
+                                       self._talk(p, c, wav, still=still, trip=trip))
 
     def _resting(self, choice, provider):
         return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()
@@ -536,7 +621,7 @@ class Client:
 
     async def test(self, role, choice, report):
         provider = replace(self.store.provider(choice.provider))
-        speech = role == "speech"
+        speech = role in VOICE_ROLES
         info = None
         connected = allowed = False
 
@@ -554,7 +639,10 @@ class Client:
             allowed = True
 
         try:
-            if speech:
+            if role == "speakers":
+                await self._talk(provider, choice, _silence())
+                accepted()
+            elif speech:
                 await self._speech(provider, choice, _silence(), accepted)
             else:
                 try:
@@ -564,6 +652,13 @@ class Client:
                     if error.status != 404:  # A typed model can work without a list.
                         raise
                 connection()
+                if role == "listener":
+                    messages = [{"role": "user", "content": 'Answer only with this JSON object: {"do":[]}'}]
+                    level = await self._level(provider, choice)
+                    reply, _ = await self._chat(provider, choice, level, messages, accepted=accepted)
+                    report(Check("Model", True, "The model answered."))
+                    report(Check("Time to first token", True, f"{reply.first_token:.2f} seconds."))
+                    return
                 if info and info.images is False:
                     report(Check("Key", None, "Only the model list was requested."))
                     report(Check("Model", True, "The server lists this model."))

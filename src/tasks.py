@@ -12,17 +12,20 @@ _policy = GLibEventLoopPolicy()
 asyncio.set_event_loop_policy(_policy)
 
 
-def spawn(coroutine):
-    """Start a coroutine and keep it alive. Cancel the returned task to stop it."""
+def spawn(coroutine, expected=()):
+    """Start a coroutine and keep it alive. Cancel the returned task to stop it.
+
+    Errors of an `expected` kind are for whoever waits for the task.
+    """
     task = _policy.get_event_loop().create_task(coroutine)
     _running.add(task)
-    task.add_done_callback(_finished)
+    task.add_done_callback(lambda task: _finished(task, expected))
     return task
 
 
-def _finished(task):
+def _finished(task, expected):
     _running.discard(task)
-    if not task.cancelled() and task.exception():
+    if not task.cancelled() and task.exception() and not isinstance(task.exception(), expected):
         # Only the location. A message could contain private text.
         error = task.exception()
         place = traceback.extract_tb(error.__traceback__)[-1]

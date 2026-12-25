@@ -61,6 +61,12 @@ class Hands:
             self._release()
             self._notice(False)
 
+    def resize(self, width, height):
+        """The shared screen has a new size, so what was aimed at is somewhere else now."""
+        self.width, self.height = width, height
+        if self.busy:
+            self.interrupt("The workspace changed its size.")
+
     def stop(self):
         """Block new input at once, then let go of everything."""
         self.live = False

@@ -52,7 +52,9 @@ class FakeVault:
         return None
 
 
-class WindowTests(unittest.TestCase):
+class WindowCase(unittest.TestCase):
+    """A window with settings that work, and a user who answers every question with `reply`."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -81,6 +83,8 @@ class WindowTests(unittest.TestCase):
     def logged(self, kind):
         return [text for *_, k, text in self.window.entries if k == kind]
 
+
+class WindowTests(WindowCase):
     def test_consent_for_each_receiver_and_kind(self):
         home, cloud = self.settings.providers
         ask = self.window.consent
@@ -241,7 +245,7 @@ class WindowTests(unittest.TestCase):
         closed = []
 
         class FailingAgent:
-            def __init__(_self, *arguments):
+            def __init__(_self, *arguments, **_):
                 _self.watch = Watch(monotonic)
                 _self.notes = [*arguments[-1], "Click “Menu”: Done."]
                 self.earlier = arguments[-1]
@@ -519,7 +523,7 @@ class WindowTests(unittest.TestCase):
         class EndlessAgent:
             notes = []
 
-            def __init__(self, *_):
+            def __init__(self, *_, **_more):
                 pass
 
             async def run(self):
@@ -589,7 +593,7 @@ class WindowTests(unittest.TestCase):
         os.set_blocking(read, False)  # fail instead of waiting when the other side stays open
 
         class QuickPortal:
-            def __init__(self, *_):
+            def __init__(self, *_, **_more):
                 pass
 
             def bind_shortcuts(self, done):
@@ -631,7 +635,7 @@ class WindowTests(unittest.TestCase):
         closed = []
 
         class FakePortal:
-            def __init__(self, *_):
+            def __init__(self, *_, **_more):
                 pass
 
             def bind_shortcuts(self, done):

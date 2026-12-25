@@ -101,6 +101,49 @@ class StartTests(unittest.TestCase):
             self.assertEqual(self.start(LOADED=loaded)[1], ["Oxygen_Blue", APP, "My_Theme"])
             self.assertEqual(self.kwin.read_text(), "")
 
+    def test_the_workspace_opens_and_closes_when_the_app_asks(self):
+        for name, body in {"plasmashell": "", "xdg-dbus-proxy": "", "dbus-run-session": 'shift; exec "$@"',
+                           "kwin_wayland": 'echo $$ > "$ROOM/kwin"; echo "$HOME $*" >> "$LOG.room"; touch "$DESK"; exec sleep 20'
+                           }.items():
+            command = self.root / name
+            command.write_text(f"#!/bin/sh\n{body}\n")
+            command.chmod(0o755)
+        shared, log = self.root / "app" / "io.github.JojoRoro.VoiceSpeed", self.root / "log.room"
+
+        def until(test):
+            deadline = time.monotonic() + 5
+            while not test() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(test())
+
+        script = self.launch(APP_SECONDS="8", WAYLAND_DISPLAY="wayland-7", WORKSPACE_SIZE="900x600")
+        until((shared / "launcher").exists)
+        self.assertFalse((shared / "desk").exists())
+        for ends in ("asked", "window closed", "app closed"):
+            with self.subTest(ends=ends):
+                (shared / "failed").unlink(missing_ok=True)
+                (shared / "want").touch()
+                until((shared / "desk").exists)
+                pid = int((self.root / "voice-speed" / "kwin").read_text())
+                if ends == "asked":
+                    (shared / "want").unlink()
+                elif ends == "window closed":
+                    os.kill(pid, signal.SIGTERM)
+                    until((shared / "failed").exists)
+                    self.assertFalse((shared / "want").exists())
+                else:
+                    script.send_signal(signal.SIGTERM)
+                    os.killpg(script.pid, signal.SIGTERM)
+                    script.wait(timeout=5)
+                    until(lambda: not (shared / "launcher").exists())
+                until(lambda: not (shared / "desk").exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+        line = log.read_text().splitlines()[0]
+        self.assertTrue(line.startswith(f"{self.root}/.local/share/voice-speed-workspace "))
+        self.assertIn(f"--wayland-display {self.root}/wayland-7", line)
+        self.assertIn("--width 900 --height 600", line)
+
     def test_missing_theme_still_opens(self):
         self.assertEqual(self.start(THEME="Other"), (0, [APP]))
         self.assertFalse(self.saved.exists())

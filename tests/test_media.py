@@ -69,16 +69,17 @@ class PictureTests(unittest.TestCase):
 
 
 class RecorderTests(unittest.TestCase):
-    def listen(self, sound, speakers=None, live="", wait=6):
+    def listen(self, sound, speakers=None, live="", wait=6, computer=False):
         """What a microphone that is left on makes of this sound."""
         with tempfile.TemporaryDirectory() as folder:
             def source(name, samples):
                 (Path(folder) / name).write_bytes(voice.wav(pcm(samples)))
                 return f"filesrc location={folder}/{name} ! wavparse ! audioconvert{live}"
             recorder = voice.Recorder(source("microphone", sound), speakers and source("speakers", speakers))
+            recorder.computer = computer
             news = []
             recorder.listen(lambda: news.append("begins"), news.append, lambda why: news.append(why))
-            self.assertEqual((recorder.live, recorder.speaking), (True, False))
+            self.assertEqual((recorder.live, recorder.speaking, recorder.hears_computer), (True, False, computer))
             end = time.monotonic() + wait
             while recorder.live and time.monotonic() < end:
                 GLib.MainContext.default().iteration(False)
@@ -100,10 +101,21 @@ class RecorderTests(unittest.TestCase):
         self.assertIn("begins", self.listen(echo, None, live))
         self.assertNotIn("begins", self.listen(echo, playing, live, 3.8))
 
+    def test_a_call_is_heard_with_the_microphone(self):
+        """For a conference. Both sides are in the recording, and the echo is not there twice."""
+        live = " ! identity sync=true"
+        for sound, played in ((quiet(3.5), quiet(.4) + speech(1.2, 200) + quiet(2)),
+                              (quiet(.4) + speech(1.2, 120) + quiet(2), quiet(3.5))):
+            begins, words, *_ = self.listen(sound, played, live, 3.6, computer=True)
+            self.assertEqual(begins, "begins")
+            with wave.open(io.BytesIO(words)) as file:
+                self.assertTrue(1.2 < file.getnframes() / file.getframerate() < 2.2)
+
     def test_without_speakers_the_microphone_still_works(self):
         recorder = voice.Recorder("audiotestsrc is-live=true", "filesrc location=/nonexistent ! wavparse")
+        recorder.computer = True
         recorder.listen(None, None, None)
-        self.assertTrue(recorder.live)
+        self.assertEqual((recorder.live, recorder.hears_computer), (True, False))
         recorder.cancel()
 
     def test_streams_that_are_out_of_step_are_opened_again(self):

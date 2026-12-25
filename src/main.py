@@ -24,16 +24,21 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 import actions
 from agent import Agent, Problem
 from bar import Bar
+from conference import Conference, RulesButton
 from eyes import Eyes
 from hands import Hands
 from hearing import RATE
+from meeting import Meeting
 from models import Client, ModelError
 from portal import Portal
+import prompts
 from reasoning import LABELS
-from store import VOICES, Store, Vault
+from store import VOICE_ROLES, VOICES, Store, Vault
 from tasks import spawn
 from version import VERSION
 from voice import Recorder
+from words import CLEAR, NOTHING, PAUSE, STOP, YES, bare
+from workspace import Workspace
 
 STATES = {
     "idle": ("Ready", "object-select-symbolic"),
@@ -48,21 +53,18 @@ STATES = {
     "asking": ("Waiting for your answer", "dialog-question-symbolic"),
     "paused": ("Paused", "media-playback-pause-symbolic"),
     "stopped": ("Stopped", "media-playback-stop-symbolic"),
+    "meeting": ("Listening to the conference", "system-users-symbolic"),
 }
 MARKS = {"request": "You", "action": "Action", "decision": "Decision", "result": "Result", "say": "Agent",
          "done": "Finished", "problem": "Problem", "check": "Check", "session": "Session", "timing": "Timing"}
-ROLES = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech"}
-SCOPES = ("window", "screen")
+ROLES = {"actor": "Main model", "judge": "Judge", "planner": "Planner", "speech": "Speech",
+         "listener": "Listener", "speakers": "Speech"}
+SCOPES = ("window", "screen", "workspace")
+NO_WORKSPACE = ("The workspace is a second desktop in a window, just for the agent. start.sh has to open it, so close the "
+                "app and open it with the start.sh of the same release. It needs KDE Plasma.")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
-YES = ("yes", "yes please", "ok", "okay", "allow", "allow once", "ja", "ja bitte", "erlauben")
 TALKING = "You started to talk."
 TYPING = "You started to type."
-# Said as the whole text, these are for the app and not for the model.
-STOP, PAUSE = ("stop", "stopp"), ("pause", "wait", "warte", "moment")
-CLEAR = ("clear context", "clear the context", "forget everything", "vergiss alles")
-# What speech models make of a cough or a hum. Ignored while the microphone is left on.
-NOTHING = ("", "you", "bye", "hm", "hmm", "mm", "mhm", "uh", "um", "äh", "ähm", "thank you", "thank you very much",
-           "thanks for watching", "thank you for watching", "vielen dank", "untertitel der amaraorgcommunity")
 
 
 def symbol(char):
@@ -82,13 +84,15 @@ class Approval:
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, store=None, recorder=None):
-        super().__init__(application=app, title="Voice Speed", default_width=460, default_height=640)
+        super().__init__(application=app, title="Voice Speed", default_width=500, default_height=680)
         self.store = store or Store(os.path.join(GLib.get_user_config_dir(), "settings.json"), Vault())
         self.client = Client(self.store, self.active_model, consent=self.consent,
                              report=lambda role, text: self.log("timing", f"{ROLES[role]}: {text}"))
         self.recorder = recorder or Recorder()
         self.access, self.details = inspect_access(X11_OUT)
         self.portal = self.eyes = self.hands = self.agent = self.task = None
+        self.workspace, self.room = Workspace(), None  # the separate desktop, and the portal inside it while it is shared
+        self.meeting = self.listening = None  # Meeting while there is a conference, and the task that runs it
         self.scope = None  # of the open session
         self.keys = {}  # shortcut name -> key description
         self.waiting = None  # future for an answer from the user
@@ -126,6 +130,7 @@ class Window(Adw.ApplicationWindow):
         header.pack_start(self.stop_button)
         menu = Gio.Menu()
         for label, name, handler in (("Save log…", "save-log", self._save_log),
+                                     ("Save conversation…", "save-talk", self._save_talk),
                                      ("About this app’s access", "access", self._show_access)):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", handler)
@@ -169,8 +174,17 @@ class Window(Adw.ApplicationWindow):
         self.stack = Gtk.Stack()
         self.stack.add_child(self.empty)
         self.stack.add_child(self.scroller)
+        self.conference = Conference(self)
+        self.pages = Gtk.Stack(vexpand=True)
+        self.pages.add_named(self.stack, "assistant")
+        self.pages.add_named(self.conference, "conference")
+        self.view = Adw.ToggleGroup(homogeneous=True, margin_start=16, margin_end=16, margin_bottom=8)
+        for name, label in (("assistant", "Assistant"), ("conference", "Conference")):
+            self.view.add(Adw.Toggle(name=name, label=label))
+        self.view.connect("notify::active-name", self._view_chosen)
 
-        self.scope_choice = Gtk.DropDown.new_from_strings(["One window, look only", "Whole screen, can act"])
+        self.scope_choice = Gtk.DropDown.new_from_strings(["One window, look only", "Whole screen, can act",
+                                                           "Workspace, can act"])
         self.scope_choice.set_tooltip_text("What the agent can see and do")
         self.scope_choice.set_selected(1 if self.store.settings.whole_screen else 0)
         self.scope_choice.connect("notify::selected", self._scope_chosen)
@@ -180,6 +194,8 @@ class Window(Adw.ApplicationWindow):
         options = Gtk.Box(spacing=8)
         options.append(self.scope_choice)
         options.append(self.share_button)
+        self.rules = RulesButton(self)
+        options.append(self.rules)
         options.append(self.money)
         self.entry = Gtk.Entry(hexpand=True, placeholder_text="What should I do?", max_length=2000)
         self.entry.connect("activate", self._submitted)
@@ -198,7 +214,7 @@ class Window(Adw.ApplicationWindow):
         bottom.append(line)
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        for widget in (status, self.preview, self.stack):
+        for widget in (status, self.view, self.preview, self.pages):
             body.append(widget)
         view = Adw.ToolbarView(content=body)
         view.add_top_bar(header)
@@ -209,8 +225,13 @@ class Window(Adw.ApplicationWindow):
     # The small bar
 
     def _compact(self, on):
-        """While something is shared, the small bar takes the place of this window."""
+        """While something is shared, the small bar takes the place of this window.
+
+        With the workspace it is not needed. This window is outside of it, where the agent cannot see or touch it.
+        """
         if on:
+            if self.scope == "workspace":
+                return
             self.bar.appear()
             self.set_visible(False)
         elif self.bar.get_visible():
@@ -238,7 +259,7 @@ class Window(Adw.ApplicationWindow):
             event = controller.get_current_event()
             if event is None or event.get_event_type() not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.KEY_PRESS):
                 return False
-            if not (self.hands and self.hands.busy):
+            if not (self.hands and self.hands.busy) or self.scope == "workspace":
                 return False
             if event.get_event_type() == Gdk.EventType.BUTTON_PRESS:
                 _, x, y = event.get_position()
@@ -262,7 +283,7 @@ class Window(Adw.ApplicationWindow):
         self.pause_button.set_visible(running and self.agent is not None)
         self.clear_button.set_sensitive(bool(self.entries) and not (running and self.agent is None))
         self.scope_choice.set_sensitive(not session and not running)
-        self.share_button.set_visible(not session)
+        self.share_button.set_visible(not session and self.view.get_active_name() == "assistant")
         self.share_button.set_sensitive(self.access and ready and not session and not running)
         self.setup_button.set_visible(not ready)
         self.empty.set_title("What should I do?" if ready else "Set up a model first")
@@ -271,10 +292,13 @@ class Window(Adw.ApplicationWindow):
             "Press Share to give permissions first, or type a request and press Start." if ready else
             "Choose the AI model that looks at your screen, for example from OpenRouter or LM Studio.")
         self.stack.set_visible_child(self.scroller if self.entries else self.empty)
-        self.mic.set_visible(bool(self.store.settings.roles["speech"]))
+        self.mic.set_visible(bool(self.store.settings.roles["speech"] or self.meeting))
         self.entry.set_placeholder_text("Your answer" if self.waiting and self.current != "paused" else
+                                        "Say something to the conference assistant" if self.meeting else
                                         "Add something" if running else "What should I do?")
-        self.send.set_label("Continue" if self.waiting else "Add" if running else "Start")
+        self.send.set_label("Continue" if self.waiting else "Add" if running or self.meeting else "Start")
+        self.rules.refresh()
+        self.conference.changed()
         self.send.set_sensitive(self.access and ready)
         self.bar.refresh(running, running and not self.waiting)
 
@@ -285,7 +309,11 @@ class Window(Adw.ApplicationWindow):
     def _show_state(self):
         """Talking comes first, whatever else happens at the same time."""
         name, detail = self.current, self.detail
-        if self.recorder.speaking:
+        if self.meeting:
+            if name in ("idle", "stopped"):
+                count, muted = len(self.meeting.people.known), "" if self.recorder.live else " The microphone is off."
+                name, detail = "meeting", f"{count or 'No'} {'person' if count == 1 else 'people'} recognised.{muted}"
+        elif self.recorder.speaking:
             name, detail = "hearing", "The agent waits until you are done." if self.agent else "Go on."
         elif self.talking:
             name = "writing"
@@ -359,9 +387,11 @@ class Window(Adw.ApplicationWindow):
         self.money.set_label(f"{steps} of {limit.max_steps} steps · {price}")
 
     def active_model(self, role, provider, model):
-        what = "voice" if role == "speech" else "pictures and text"
+        if role == "listener" or role in VOICE_ROLES and self.meeting:
+            return  # these work all the time, next to the agent
+        what = "voice" if role in VOICE_ROLES else "pictures and text"
         self.where = f"{ROLES[role]}: {model}. Sending {what} to {provider.name} ({provider.address.where})."
-        if role != "speech":
+        if role not in VOICE_ROLES:
             self.state(self.current)
 
     def notify_user(self, title, text, code=None):
@@ -427,6 +457,9 @@ class Window(Adw.ApplicationWindow):
             return True
         if not text or not self.access:
             return False
+        if self.meeting:
+            self.meeting.write(text)
+            return True
         if self.agent and self.task:
             self.log("request", text)
             self.agent.tell(text)
@@ -468,20 +501,14 @@ class Window(Adw.ApplicationWindow):
 
     async def _work(self, goal, scope):
         """One task from the request to the result. Stopping cancels it at any point."""
-        well, agent, past, result = False, None, [], "It ended early, before it was complete."
-        memory = self.past  # clear() replaces it
+        well = False
         try:
             if not self.portal and not await self._open_session(scope):
                 self.log("session", "Cancelled. Nothing was shared.")
                 return
             if self.floating:
                 self._compact(True)
-            self.log("session", self._models())
-            past = self._earlier()
-            agent = self.agent = Agent(goal, self.client, self.eyes, self.hands, self, self.store.settings, past)
-            self.refresh()
-            result = f"Its result: {await agent.run()}"
-            self.notify_user("Finished", result.partition(": ")[2])
+            await self._one_task(goal)
             well = True
         except (Problem, ModelError) as error:
             self.log("problem", str(error))
@@ -490,11 +517,8 @@ class Window(Adw.ApplicationWindow):
             self.log("problem", "Something went wrong inside the app, so the task ended.")
             raise  # tasks.py reports where
         finally:
-            if agent:
-                steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
-                memory.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
-                self.task = self.agent = None
+                agent, self.task, self.agent = self.agent, None, None
                 closing = self.portal and not well
                 if closing:
                     self._close_session()
@@ -504,6 +528,140 @@ class Window(Adw.ApplicationWindow):
                     self.log("session", "Sharing and input are off.")
                 self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
                 self.state("idle")
+
+    async def _one_task(self, goal):
+        """Let the agent do it with the open session. Returns its closing text."""
+        memory = self.past  # clear() replaces it
+        settings, scope = self.store.settings, self.scope
+        self.log("session", self._models())
+        past = self._earlier()
+        agent = self.agent = Agent(goal, self.client, self.eyes, self.hands, self, settings, past,
+                                   extra=lambda: prompts.extra(scope, settings.instructions(scope)))
+        self.refresh()
+        well, result = False, "It ended early, before it was complete."
+        try:
+            text = await agent.run()
+            well, result = True, f"Its result: {text}"
+            self.notify_user("Finished", text)
+            return text
+        finally:
+            steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
+            memory.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
+
+    # The conference, see meeting.py
+
+    def _view_chosen(self, group, _param):
+        self.pages.set_visible_child_name(group.get_active_name())
+        self.refresh()
+
+    def meeting_problem(self):
+        """Why no conference can start, or None."""
+        roles, everyone = self.store.settings.roles, self.store.settings.command == "everyone"
+        if not roles["actor"]:
+            return "Set up a main model first."
+        if not roles["speakers"] and not (everyone and roles["speech"]):
+            return ("Choose a “Conference speech” model that can tell people apart. OpenRouter has several. "
+                    + ("" if roles["speech"] else "It is also needed to understand anybody."))
+        return None
+
+    def start_meeting(self):
+        if self.meeting or self.task or not self.access:
+            return False
+        if self.meeting_problem():
+            self.open_settings()
+            return False
+        self.task = spawn(self._prepare_meeting(SCOPES[self.scope_choice.get_selected()]))
+        self.refresh()
+        return True
+
+    async def _prepare_meeting(self, scope):
+        settings = self.store.settings
+        try:
+            sound = " and everything this computer plays" if settings.computer_sound else ""
+            if not await self._confirm(
+                    "Does everybody know?", f"The microphone stays on. What people say{sound} goes to your speech provider, "
+                    "and the text to the model that listens. Tell everybody before you start. In many countries it is "
+                    "forbidden to record people without their consent.", "Everybody agrees"):
+                return
+            if not self.portal and not await self._open_session(scope):
+                self.log("session", "Cancelled. Nothing was shared.")
+                return
+            self.mic.set_active(False)  # opens again with other settings
+            self.recorder.margin, self.recorder.computer = None, settings.computer_sound
+            self.meeting = Meeting(self.client, self, settings, self.scope)
+            self.conference.show_meeting(self.meeting)
+            self.log("session", "The conference began.")
+            self.listening = spawn(self._meet(self.meeting))
+            self.mic.set_active(True)
+            if settings.computer_sound and self.recorder.live and not self.recorder.hears_computer:
+                self.log("problem", "What the computer plays cannot be recorded, so people in a call are not heard. "
+                                    "Only the microphone is on.")
+            if self.floating:
+                self._compact(True)
+        except Problem as error:
+            self.log("problem", str(error))
+            self.notify_user("Could not share", str(error))
+        finally:
+            if self.task is asyncio.current_task():
+                self.task = None
+                self.state("idle")
+
+    async def _meet(self, meeting):
+        reason = "The conference ended"
+        try:
+            await meeting.run()
+        except Problem as error:
+            self.log("problem", str(error))
+            self.notify_user("The conference ended", str(error))
+        except Exception:
+            self.log("problem", "Something went wrong inside the app, so the conference ended.")
+            raise
+        finally:
+            if self.meeting is meeting:
+                self.listening = None  # this very task, which must not cancel itself
+                self.stop(reason)
+
+    def begin(self, goal):
+        """The conference has a task for the agent."""
+        async def work():
+            try:
+                return await self._one_task(goal)
+            finally:
+                if self.task is asyncio.current_task():
+                    agent, self.task, self.agent = self.agent, None, None
+                    if agent:
+                        self.log("timing", agent.watch.summary())
+                    self.state("idle")
+
+        self.task = spawn(work(), (Problem, ModelError))
+        return self.task
+
+    def cut(self):
+        """End the running task at once, but nothing else."""
+        task, self.task, self.agent = self.task, None, None
+        if self.hands:
+            self.hands.interrupt("Stopped in the conference.")
+        if task:
+            task.cancel()
+        self.state("idle")
+
+    def tell(self, text):
+        if self.waiting and self.current != "paused":
+            self.waiting.set_result(text)
+        elif self.agent:
+            self.agent.tell(text)
+
+    def progress(self):
+        return " / ".join(note[:200] for note in self.agent.notes[-4:]) if self.agent else ""
+
+    def talking_now(self):
+        return self.recorder.speaking
+
+    def changed(self):
+        self._show_state()
+
+    def spent_talking(self, cost, known):
+        self.money.set_label(f"${cost:.3f}{'' if known else ' + unknown'} for listening")
 
     def _earlier(self):
         """Notes about the last tasks, unless a server would get them that was not part of those tasks."""
@@ -528,6 +686,8 @@ class Window(Adw.ApplicationWindow):
         settings = self.store.settings
         if scope == "screen" and not settings.whole_screen:
             return False
+        if scope == "workspace" and not self.workspace.offered:
+            raise Problem(NO_WORKSPACE)
         if not await self._disclose(scope) or scope == "screen" and not settings.whole_screen:
             return False
         self.scope = scope
@@ -543,6 +703,7 @@ class Window(Adw.ApplicationWindow):
         portal = self.portal
         bound = loop.create_future()
         portal.bind_shortcuts(lambda keys: bound.done() or bound.set_result(keys))
+        sharer = portal
         try:
             await asyncio.wait({bound, opened}, return_when=asyncio.FIRST_COMPLETED)
             if opened.done():
@@ -554,7 +715,7 @@ class Window(Adw.ApplicationWindow):
                          + (f" Turn the microphone on or off with {self.keys['talk']}." if "talk" in self.keys
                             and settings.roles["speech"] else "")
                          + (f" Type with {self.keys['type']}." if "type" in self.keys else ""))
-            elif scope == "screen" and not await self._confirm(
+            elif scope != "window" and not await self._confirm(
                     "No stop shortcut", "No key is set for stopping the agent. You can only stop it with the Stop "
                     "button or by ending the sharing.", "Continue anyway"):
                 self._close_session()
@@ -566,7 +727,14 @@ class Window(Adw.ApplicationWindow):
                 else:
                     opened.set_result((fd, node, properties))
 
-            portal.watch_lock(lambda: portal.share(scope, shared))
+            if scope == "workspace":
+                self.state("sharing", "Opening the workspace.")
+                try:
+                    connection = await self.workspace.enter()
+                except RuntimeError as error:
+                    raise Problem(str(error)) from None
+                self.room = sharer = Portal(fail, self.stop, connection=connection)
+            portal.watch_lock(lambda: sharer.share(scope, shared))
             fd, node, properties = await opened
         except Problem:
             self._close_session()
@@ -580,18 +748,21 @@ class Window(Adw.ApplicationWindow):
         await self.eyes.start()
         if self.portal is not portal:  # it could not start and everything is closed again
             raise asyncio.CancelledError
-        if scope == "screen":
+        if scope != "window":
             if not size:
                 self._close_session()
                 raise Problem("The desktop did not say how large the shared screen is.")
             self.hands = Hands(lambda method, signature, *values:
-                               portal.send_input(node, method, signature, *values),
+                               sharer.send_input(node, method, signature, *values),
                                size, settings.pointer_speed, settings.typing_delay, symbol,
-                               allowed=lambda: settings.whole_screen and settings.mode != "look",
+                               allowed=lambda: (settings.whole_screen or scope == "workspace") and settings.mode != "look",
                                notice=self._acting)
-        self.log("session", "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
+            self.eyes.on_resize = self.hands.resize
+        self.log("session", "The agent can use mouse and keyboard in the workspace, and nowhere else. You can go on "
+                            "working in your own windows." if scope == "workspace" else
+                 "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
                  "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
-        if not self.floating:
+        if not self.floating and scope != "workspace":
             self.log("session", "Open the app with the newest start.sh to get a small bar that stays on top instead "
                                 "of this window. It needs KDE Plasma 6.6.")
         return True
@@ -606,14 +777,21 @@ class Window(Adw.ApplicationWindow):
                 if line not in lines:
                     lines.append(line)
                     new += [f"{provider.address.origin} screenshots"]
+        if scope == "workspace":
+            new.append("workspace")
         unknown = [entry for entry in new if entry not in settings.disclosed]
-        if scope == "window" and not unknown:
+        if scope != "screen" and not unknown:
             return True
         text = ("These receive pictures of what you share and your requests:\n" + "\n".join(lines))
         if scope == "screen":
             text = ("The agent can see and touch every window and notification on the screen you share. "
                     "Close private windows first, or share a second monitor.\n\n" + text)
-        if not await self._confirm("Share your whole screen?" if scope == "screen" else "Send pictures to a model?",
+        elif scope == "workspace":
+            text = ("The workspace is a second desktop in a window, and the agent can only see and touch what is in it. "
+                    "Programs there start fresh, without your accounts. But they run as you, so they can open your "
+                    "files.\n\n" + text)
+        if not await self._confirm("Share your whole screen?" if scope == "screen" else "Use the workspace?"
+                                   if "workspace" in unknown else "Send pictures to a model?",
                                    text, "Share"):
             return False
         settings.disclosed += unknown
@@ -622,15 +800,17 @@ class Window(Adw.ApplicationWindow):
 
     async def consent(self, role, provider):
         """Asked before every request. True once the user knows that this server receives this kind of data."""
-        kind = "voice" if role == "speech" else "screenshots"
+        kind = "voice" if role in VOICE_ROLES else "conversation" if role == "listener" else "screenshots"
         entry = f"{provider.address.origin} {kind}"
         if entry in self.store.settings.disclosed:
             return True
         where = f"{provider.name} ({provider.address.origin}, {provider.address.where})"
         self.notify_user("A question before sending", f"Send to {provider.name}?")
         if not await self._confirm(
-                "Send your voice?" if kind == "voice" else "Send pictures to another model?",
+                "Send your voice?" if kind == "voice" else "Send the conversation to a model?" if kind == "conversation" else
+                "Send pictures to another model?",
                 f"{where} turns your recordings into text. This app does not save them." if kind == "voice" else
+                f"{where} reads what people say in the conference, and decides what to do." if kind == "conversation" else
                 f"{where} receives pictures of what you share and your requests.", "Send"):
             return False
         self.store.settings.disclosed.append(entry)
@@ -761,6 +941,10 @@ class Window(Adw.ApplicationWindow):
                                    "limits again? You can change them in the settings.", "Continue")
 
     def speaking(self):
+        """The user talks to the agent. In a conference people talk to each other, and meeting.py decides what counts."""
+        return not self.meeting and self._speaks()
+
+    def _speaks(self):
         return self.recorder.speaking or self.talking is not None
 
     async def quiet(self):
@@ -773,6 +957,8 @@ class Window(Adw.ApplicationWindow):
     async def free(self):
         """Wait until the user is done talking, typing or using the bar."""
         await self.quiet()
+        if self.scope == "workspace":  # its mouse and keyboard are not the user's
+            return
         if monotonic() < self.hold:
             self.state("thinking", "Waiting until you are done.")
         while monotonic() < self.hold:
@@ -785,6 +971,8 @@ class Window(Adw.ApplicationWindow):
         await self.quiet()
 
     def has_focus(self):
+        if self.scope == "workspace":
+            return False
         return self.is_active() or self.bar.is_active() or bool(self.approval and self.approval.window.is_active())
 
     def untypeable(self, text):
@@ -818,14 +1006,14 @@ class Window(Adw.ApplicationWindow):
         self.down.add(name)
         if name == "allow" and self.approval and not self.hands.busy:
             self.decide(True)
-        elif name == "talk" and (self.mic.get_active() or self.store.settings.roles["speech"]):
+        elif name == "talk" and (self.mic.get_active() or self.meeting or self.store.settings.roles["speech"]):
             self.mic.set_active(not self.mic.get_active())
         elif name == "type":
             self._type_here()
 
     def _type_here(self):
         """Put the keyboard into the text field. What the agent types must not land there, so it pauses."""
-        if self.hands and self.hands.busy:
+        if self.hands and self.hands.busy and self.scope != "workspace":
             self.hands.interrupt(TYPING)
         if self.bar.get_visible():
             self.bar.type()
@@ -845,6 +1033,8 @@ class Window(Adw.ApplicationWindow):
 
     def _voice(self):
         """The user starts to talk. The agent's hands stop right now, and it waits for the words."""
+        if self.meeting:
+            return
         if self.hands:
             self.hands.interrupt(TALKING)
         self.log("timing", "You started to talk.")
@@ -859,7 +1049,10 @@ class Window(Adw.ApplicationWindow):
                                "talk louder or choose Everyone in the settings.")
 
     def _words(self, sound):
-        if sound:
+        if self.meeting:
+            if sound:
+                self.meeting.hear(sound)
+        elif sound:
             self.log("timing", f"You finished talking. {(len(sound) - 44) / 2 / RATE:.2f} s of sound.")
             self.heard.append(sound)
             if not self.talking:
@@ -878,7 +1071,7 @@ class Window(Adw.ApplicationWindow):
                     if not error.retry:  # it would fail again after every sentence
                         self.mic.set_active(False)
                     continue
-                if "".join(c for c in text.lower() if c.isalnum() or c == " ").strip() in NOTHING:
+                if bare(text) in NOTHING:
                     self.log("timing", f"“{text}” was ignored, because it says nothing.")
                     continue
                 if not text:
@@ -910,6 +1103,8 @@ class Window(Adw.ApplicationWindow):
         """Start afresh: forget earlier tasks, the log and a task that still runs. Sharing goes on."""
         if self.task and not self.agent:
             return  # the desktop still asks what to share
+        if self.meeting and self.meeting.current:
+            self.meeting.stop_job(self.meeting.current)
         task, self.task, self.agent = self.task, None, None
         if self.hands:
             self.hands.interrupt("Cleared by you.")
@@ -931,10 +1126,11 @@ class Window(Adw.ApplicationWindow):
         self._let_go()
         self.mic.set_active(False)
         agent = self.agent
-        for task in (self.task, self.talking):
+        for task in (self.listening, self.task, self.talking):
             if task:
                 task.cancel()
-        self.task = self.agent = self.talking = None
+        self.task = self.agent = self.talking = self.listening = self.meeting = None
+        self.recorder.margin, self.recorder.computer = VOICES[self.store.settings.voices], False
         active = self.portal is not None
         self._close_session()
         self.where = ""
@@ -952,9 +1148,11 @@ class Window(Adw.ApplicationWindow):
         eyes, self.eyes = self.eyes, None
         if eyes:
             eyes.stop()
+        room, self.room = self.room, None
         portal, self.portal = self.portal, None
-        if portal:
-            portal.close()
+        for one in (room, portal):
+            if one:
+                one.close()
         self._let_go()  # without the portal, the end of the talk key would go unnoticed
         self.mic.set_active(False)
         self.scope, self.keys = None, {}
@@ -966,23 +1164,35 @@ class Window(Adw.ApplicationWindow):
         if self.bar.get_visible():  # this window is only open for the log
             self.set_visible(False)
             return True
+        if self.workspace.open and not self.leaving:
+            spawn(self._leave())
+            return True
         self.stop("Closed")
+        self.workspace.leave()
         self.client.close()
         self.get_application().quit()
         return False
 
+    leaving = False  # the user agreed to close the workspace
+
+    async def _leave(self):
+        if await self._confirm("Close the workspace too?", "Programs in it end. Save your work there first.", "Close"):
+            self.leaving = True
+            self.close()
+
     # Settings and menu
 
-    def open_settings(self, *_):
+    def open_settings(self, *_, page=None):
         from settings_ui import SettingsDialog
-        SettingsDialog(self.store, self.client, self._settings_changed).present(self)
+        SettingsDialog(self.store, self.client, self._settings_changed, page).present(self)
 
     def _settings_changed(self):
         settings = self.store.settings
         if self.scope == "screen" and not settings.whole_screen:
             self.stop("Whole-screen control was turned off")
-        self.recorder.margin = VOICES[settings.voices]
-        if self.recorder.live and not settings.roles["speech"]:
+        if not self.meeting:
+            self.recorder.margin = VOICES[settings.voices]
+        if self.recorder.live and not settings.roles["speech"] and not self.meeting:
             self._let_go()
             self.mic.set_active(False)
         if self.hands:
@@ -990,13 +1200,19 @@ class Window(Adw.ApplicationWindow):
             if settings.mode == "look" and self.hands.busy:
                 self.hands.interrupt("Look only was turned on.")
         if not settings.whole_screen:
-            self.scope_choice.set_selected(0)
+            if self.scope_choice.get_selected() == 1:
+                self.scope_choice.set_selected(0)
         elif not self.portal and settings.whole_screen != getattr(self, "_whole", False):
             self.scope_choice.set_selected(1)
         self._whole = settings.whole_screen
         self.refresh()
 
     def _scope_chosen(self, *_):
+        if self.scope_choice.get_selected() == 2 and not self.workspace.offered:
+            self.scope_choice.set_selected(0)
+            dialog = Adw.AlertDialog(heading="No workspace", body=NO_WORKSPACE)
+            dialog.add_response("ok", "Close")
+            dialog.present(self)
         if self.scope_choice.get_selected() == 1 and not self.store.settings.whole_screen:
             self.scope_choice.set_selected(0)
             dialog = Adw.AlertDialog(heading="Whole-screen control is off",
@@ -1014,8 +1230,14 @@ class Window(Adw.ApplicationWindow):
                           "", *lines, ""])
 
     def _save_log(self, *_):
-        dialog = Gtk.FileDialog(title="Save log", initial_name="voice-speed-log.txt")
-        text = self.log_text()
+        self._save("Save log", "voice-speed-log.txt", self.log_text())
+
+    def _save_talk(self, *_):
+        meeting = self.conference.meeting
+        self._save("Save conversation", "conversation.txt", meeting.text() if meeting else "")
+
+    def _save(self, title, name, text):
+        dialog = Gtk.FileDialog(title=title, initial_name=name)
 
         def chosen(_dialog, result):
             try:
@@ -1023,7 +1245,7 @@ class Window(Adw.ApplicationWindow):
                 file.replace_contents(text.encode(), None, False, Gio.FileCreateFlags.PRIVATE, None)
             except GLib.Error as error:
                 if not error.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
-                    self.log("problem", "The log could not be saved.")
+                    self.log("problem", "The file could not be saved.")
 
         dialog.save(self, None, chosen)
 

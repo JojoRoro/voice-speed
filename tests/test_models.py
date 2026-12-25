@@ -566,6 +566,41 @@ class ModelTests(unittest.TestCase):
                       b'filename="voice.wav"', b"RIFF-fake"):
             self.assertIn(field, body)
 
+    def test_who_said_what(self):
+        self.store.settings.roles["speakers"] = [self.preferred]
+        words = [{"word": w, "start": n, "end": n + 1, "speaker": s} for n, (w, s) in
+                 enumerate((("Open", 0), ("it", 0), ("No", 1), ("Yes", 0)))]
+        for reply, expected, cost in (
+                ({"text": "x", "segments": [{"start": 0, "end": 4, "text": "x", "speaker": 0}], "words": words, "usage": {"cost": .02}},
+                 [("0", "Open it", 0, 2), ("1", "No", 2, 3), ("0", "Yes", 3, 4)], .02),
+                ({"segments": [{"start": 0, "end": 2.5, "text": " Hi ", "speaker_id": "a"}, {"start": 3, "end": 4, "text": " "}]},
+                 [("a", "Hi", 0, 2.5)], 0.0),
+                ({"text": " nobody knows "}, [(None, "nobody knows", 0, 0)], 0.0), ({"text": ""}, [], 0.0)):
+            self.one.responses.append(reply)
+            pieces, price = self.run_async(self.client.talk(b"RIFF-fake"))
+            self.assertEqual([(p.speaker, p.text, p.start, p.end) for p in pieces], expected)
+            self.assertEqual(price, 0.0)  # it runs on this computer
+        body = self.one.calls[0][2]
+        self.assertTrue(b'name="diarize"' in body and b"verbose_json" in body)
+        for bad in ({"segments": 1}, {"segments": [1]}, {"words": [{"word": "a", "speaker": 1}]},
+                    {"segments": [{"text": "a", "start": -1, "end": 2}]}, {"segments": [{"text": "a", "start": 0, "end": 2, "speaker": []}]}):
+            self.one.responses.extend([bad] * 3)
+            with self.subTest(bad=bad), self.assertRaises(ModelError):
+                self.run_async(self.client.talk(b"RIFF-fake"))
+        self.store.settings.roles["speakers"] = [Choice(self.a.id, "gpt-transcribe-diarize")]
+        self.one.responses.append({"segments": []})
+        self.run_async(self.client.talk(b"RIFF-fake"))
+        self.assertIn(b"diarized_json", self.one.calls[-1][2])
+
+    def test_router_lists_models_that_tell_people_apart(self):
+        able = [{"type": "transcription", "supported_parameters": {"diarize": {"type": "boolean"}}}]
+        self.one.responses.append({"data": [{"id": "able", "output_modalities": able}, {"id": "not", "output_modalities": [
+            {"type": "transcription", "supported_parameters": {}}]}, {"id": "vague"}]})
+        with self.router():
+            found = self.run_async(self.client.list_models(self.a, speech=True, speakers=True))
+        self.assertEqual([info.id for info in found], ["able"])
+        self.assertTrue(self.one.calls[0][0].endswith("/audio/transcriptions/models"))
+
     def checks(self, *responses, role="actor"):
         self.one.responses.extend(responses)
         reports = []

@@ -17,6 +17,7 @@ window.controls > box { background: @window_bg_color; color: @window_fg_color; b
 .orb { min-width: 34px; min-height: 34px; border-radius: 17px; background: @accent_bg_color; color: @accent_fg_color; }
 .orb.idle, .orb.stopped, .orb.sharing { background: alpha(@window_fg_color, .12); color: @window_fg_color; }
 .orb.hearing, .orb.writing, .talk:checked { background: @error_bg_color; color: @error_fg_color; }
+.pill-chip > button { border-radius: 99px; padding: 3px 10px 3px 5px; }
 .stop, .stop:disabled { background: @error_bg_color; color: @error_fg_color; }
 .orb.waiting, .orb.asking, .orb.paused { background: @warning_bg_color; color: @warning_fg_color; }
 """

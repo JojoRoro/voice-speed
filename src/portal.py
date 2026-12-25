@@ -32,6 +32,7 @@ POINTER_AS_DATA = 4  # its position comes with every movement, and it is not pai
 SCOPES = {
     "window": (SCREENCAST, WINDOW),
     "screen": (REMOTE, MONITOR),
+    "workspace": (REMOTE, MONITOR),  # the only screen of a separate desktop, see workspace.py
 }
 
 
@@ -45,8 +46,8 @@ class Portal:
     on_shortcut(name, pressed): "allow", "talk" or "type" went down or up.
     """
 
-    def __init__(self, on_error, on_stop, on_shortcut=lambda name, pressed: None):
-        self.connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    def __init__(self, on_error, on_stop, on_shortcut=lambda name, pressed: None, connection=None):
+        self.connection = connection or Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.input_session = None
         self._on_error = on_error
         self._on_stop = on_stop
@@ -67,6 +68,7 @@ class Portal:
             "org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
             "/org/freedesktop/DBus", NAME, Gio.DBusSignalFlags.NONE,
             self._on_owner_changed))
+        self._lost = connection and connection.connect("closed", lambda *_: self._stop("The workspace was closed"))
 
     # Public API
 
@@ -149,13 +151,14 @@ class Portal:
             raise RuntimeError("share can be used once, before close")
         interface, source_type = SCOPES[scope]
 
+        combined = interface == REMOTE
         if scope == "screen" and not self._unlocked:
             self._fail("Desktop lock status is unknown. Input is disabled.")
             return
 
         # For combined sessions persistence is set on SelectDevices only.
         def created():
-            if scope == "screen":
+            if combined:
                 self._request(REMOTE, "SelectDevices", "(oa{sv})", (session,),
                               {"types": GLib.Variant("u", KEYBOARD_AND_POINTER),
                                "persist_mode": GLib.Variant("u", 0)},
@@ -168,7 +171,7 @@ class Portal:
                 "types": GLib.Variant("u", source_type),
                 "multiple": GLib.Variant("b", False),
                 "cursor_mode": GLib.Variant("u", POINTER_AS_DATA),
-                **({} if scope == "screen" else {"persist_mode": GLib.Variant("u", 0)}),
+                **({} if combined else {"persist_mode": GLib.Variant("u", 0)}),
             }, start)
 
         def start(_results):
@@ -183,7 +186,7 @@ class Portal:
             if properties.get("source_type") != source_type:
                 self._fail("The desktop shared a different kind of source than requested")
                 return
-            if scope == "screen" and results.get("devices") != KEYBOARD_AND_POINTER:
+            if combined and results.get("devices") != KEYBOARD_AND_POINTER:
                 self._fail("Keyboard and pointer permission was not granted")
                 return
             # The portal sometimes blocks itself for 25 seconds here, so wait longer than that.
@@ -202,7 +205,7 @@ class Portal:
             except GLib.Error as error:
                 self._fail(f"Could not open the shared picture: {error.message}")
                 return
-            if scope == "screen":
+            if combined:
                 self.input_session = session
             ready(fd, node_id, properties)
 
@@ -239,6 +242,9 @@ class Portal:
         for subscription in self._subscriptions:
             self.connection.signal_unsubscribe(subscription)
         self._subscriptions.clear()
+        if self._lost:
+            self.connection.disconnect(self._lost)
+            self.connection.close(None, None)
 
     # Requests and sessions
 

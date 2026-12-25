@@ -11,12 +11,16 @@ from urllib.parse import urlsplit
 import address
 import reasoning
 
-ROLES = ("actor", "planner", "judge", "speech")
+ROLES = ("actor", "planner", "judge", "speech", "listener", "speakers")
+VOICE_ROLES = ("speech", "speakers")  # these receive sound
 MODES = ("yolo", "supervised", "step", "look")
 # Which voices count while the microphone is left on: how many dB quieter than the user they may be.
 VOICES = {"all": None, "near": 12, "nearest": 9}
 LIMITS = {"pointer_speed": (200, 5000), "typing_delay": (1, 300), "max_steps": (1, 500),
-          "max_minutes": (1, 240), "max_usd": (0.01, 100.0)}
+          "max_minutes": (1, 240), "max_usd": (0.01, 100.0), "max_talk_usd": (0.01, 100.0)}
+WHERE = ("always", "workspace")  # where a set of instructions counts
+COMMAND = ("chosen", "everyone")  # who may give tasks in a conference
+HELP = ("asked", "useful")  # when the conference assistant does something
 
 
 @dataclass
@@ -42,6 +46,15 @@ class Choice:
 
 
 @dataclass
+class Rules:
+    """A set of instructions that the user wrote and can turn on and off."""
+    name: str
+    text: str
+    on: bool = True
+    where: str = "always"
+
+
+@dataclass
 class Settings:
     providers: list = field(default_factory=list)
     # Per role: the preferred model first, then backups in order.
@@ -55,10 +68,21 @@ class Settings:
     max_minutes: int = 10
     max_usd: float = 0.5
     voices: str = "near"
+    rules: list = field(default_factory=list)
+    command: str = "chosen"
+    help: str = "asked"
+    called: str = "Computer"  # what people in a conference call the assistant
+    computer_sound: bool = False  # a conference also hears what this computer plays, for calls
+    max_talk_usd: float = 2.0  # for listening to one conference, without the tasks
     # "origin kind" pairs the user has been told about, kind is screenshots, text or voice.
     disclosed: list = field(default_factory=list)
     # What only a newer version knows. It is kept, so that switching between releases loses nothing.
     later: dict = field(default_factory=dict)
+
+    def instructions(self, scope):
+        """What the user wants the models to know with this scope."""
+        return "\n\n".join(f"{r.name}:\n{r.text}" for r in self.rules
+                           if r.on and r.text.strip() and (r.where == "always" or r.where == scope))
 
 
 def _only_known(kind, raw):
@@ -104,8 +128,15 @@ def load(text):
                     for role, choices in result.roles.items()}
     result.mode = _one_of(result.mode, MODES, "supervised")
     result.voices = _one_of(result.voices, VOICES, "near")
-    if type(result.whole_screen) is not bool:
+    result.command = _one_of(result.command, COMMAND, "chosen")
+    result.help = _one_of(result.help, HELP, "asked")
+    result.rules = [_only_known(Rules, r) for r in result.rules]
+    for rules in result.rules:
+        rules.where = _one_of(rules.where, WHERE, "workspace")
+    if any(type(value) is not bool for value in (result.whole_screen, result.computer_sound, *(r.on for r in result.rules))):
         raise ValueError("bad control settings")
+    if any(type(value) is not str for value in (result.called, *(t for r in result.rules for t in (r.name, r.text)))):
+        raise ValueError("bad text")
     for name, (low, high) in LIMITS.items():
         if type(getattr(result, name)) not in (int, float):
             raise ValueError(f"{name} is not a number")

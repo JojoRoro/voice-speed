@@ -72,9 +72,11 @@ class Watch:
 
 
 class Agent:
-    def __init__(self, goal, client, eyes, hands, ui, settings, past=(), clock=monotonic, sleep=asyncio.sleep):
+    def __init__(self, goal, client, eyes, hands, ui, settings, past=(), clock=monotonic, sleep=asyncio.sleep,
+                 extra=lambda: ""):
         self.goal, self.client, self.eyes, self.hands = goal, client, eyes, hands
         self.ui, self.settings, self.clock, self.sleep = ui, settings, clock, sleep
+        self.extra = extra  # what else the models are told, such as the user's instructions, which can change any time
         self.notes = list(past)  # what the model is told about the past
         self.loops = Loops()
         self.restless = set()  # cells that changed by themselves before the model decided, such as a video
@@ -264,7 +266,7 @@ class Agent:
                               "To aim at something in it, give x and y from 0 to 1000 across this closer view and "
                               'add "view":"closer".'.format(*self.view)), _image(jpeg)]
         content.append(_text(prompts.REMINDER))
-        system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY)
+        system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY) + self.extra()
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
 
     def _where(self):
@@ -273,7 +275,7 @@ class Agent:
         return "The mouse pointer is at x {:.0f}, y {:.0f}. It is not visible in the picture.\n".format(*self.eyes.pointer)
 
     async def _side_messages(self, system, extra=""):
-        content = [_text(f"Task from the user: {self.goal}\n\nRecent actions:\n{self._story()}\n{extra}")]
+        content = [_text(f"Task from the user: {self.goal}\n{self.extra()}\n\nRecent actions:\n{self._story()}\n{extra}")]
         if self.earlier:
             content += [_text("Earlier picture:"), _image(self.earlier.jpeg(1000))]
         content += [_text("Newest picture:"), _image((await self._picture()).jpeg())]
