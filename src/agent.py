@@ -3,7 +3,7 @@
 The parts it needs are passed in, so tests can run it with a fake model, screen and mouse:
   client  models.Client             eyes   eyes.Eyes
   hands   hands.Hands, or None when only looking is possible
-  ui      the main window: state, log, spent (plain calls); approve, ask, more, paused, free (await the user);
+  ui      the main window: state, log, spent (plain calls); approve, ask, more, paused, quiet, free (await the user);
           has_focus, untypeable, speaking (questions about the desktop and the user)
 """
 
@@ -34,6 +34,10 @@ class Said(str):
     """A note with the user's own words. These are always kept."""
 
 
+class Interrupted(Exception):
+    """The user said something new or wants a pause, so whatever the agent waits for does not matter any more."""
+
+
 class Problem(Exception):
     """Ends the task with a message for the user."""
 
@@ -57,6 +61,7 @@ class Agent:
         self.warning = None  # from the judge, makes the next action need approval
         self.pausing = False
         self.told = False  # the user added something that the model has not seen yet
+        self.news = asyncio.Event()  # set together with one of these two
 
     @property
     def can_act(self):
@@ -66,6 +71,24 @@ class Agent:
         """The user adds something while the task runs."""
         self.notes.append(Said(f"The user adds: {text}"))
         self.told = True
+        self.loops.failed = False  # a step that was cut short for these words is no failure
+        self.news.set()
+
+    def pause(self):
+        self.pausing = True
+        self.news.set()
+
+    async def _unless_news(self, work):
+        """Wait for `work`, but give up at once when there is news."""
+        work, news = asyncio.ensure_future(work), asyncio.ensure_future(self.news.wait())
+        try:
+            await asyncio.wait({work, news}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                raise Interrupted
+            return work.result()
+        finally:
+            work.cancel()
+            news.cancel()
 
     def _overtaken(self, what):
         """True when the user said something newer or wants a pause. The decision of the model is then outdated."""
@@ -80,41 +103,68 @@ class Agent:
         if self.hands:
             self.hands.obstacle = None  # whatever happened before this task
         while True:
+            await self._user(self.ui.quiet())  # words on their way belong into the next request
             if self.pausing:
                 await self._pause("Paused by you.")
-            if not await self._within_limits(self.steps):
-                return "Stopped at the limit."
-            self.steps += 1
-            reply = await self._ask("actor", self._actor_messages)
-            if self._overtaken("Your last reply"):
-                continue
             try:
-                action = aimed(parse(reply), self.view)
-            except Rejected as error:
-                action = None if self.can_act else plain_answer(reply)
-                if not action:
-                    self.ui.log("problem", f"The model's reply could not be used. {error} It said: “{_start(reply)}”")
-                    self.notes.append(f"Your reply was rejected and nothing happened: {error} {prompts.REMINDER}")
-                    await self._trouble(self.loops.reject())
-                    continue
-            if action.kind in INPUT:
-                self.closer = None
-                if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
-                    return "Stopped at the limit."
-                await self._act(action)
-                if self.steps % 5 == 0:
-                    await self._routine_check()
-            elif action.kind == "done":
-                if await self._really_done(action):
-                    return action.text
-            else:
-                await self._talk(action)
+                result = await self._step()
+            except Interrupted:
+                self._overtaken("What you were about to do")
+                continue
+            if result is not None:
+                return result
+
+    async def _step(self):
+        """One reply of the model and what follows from it. Returns the closing text at the end of the task."""
+        if not await self._within_limits(self.steps):
+            return "Stopped at the limit."
+        self.steps += 1
+        self.news.clear()  # the model hears about it now
+        reply = await self._ask("actor", self._actor_messages)
+        await self._user(self.ui.quiet())  # whoever talks may be about to change everything
+        if self._overtaken("Your last reply"):
+            return None
+        try:
+            action = aimed(parse(reply), self.view)
+        except Rejected as error:
+            action = None if self.can_act else plain_answer(reply)
+            if not action:
+                self.ui.log("problem", f"The model's reply could not be used. {error} It said: “{_start(reply)}”")
+                self.notes.append(f"Your reply was rejected and nothing happened: {error} {prompts.REMINDER}")
+                await self._trouble(self.loops.reject())
+                return None
+        if action.kind in INPUT:
+            self.closer = None
+            if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
+                return "Stopped at the limit."
+            await self._act(action)
+            if self.steps % 5 == 0:
+                await self._routine_check()
+        elif action.kind == "done":
+            if await self._really_done(action):
+                return action.text
+        else:
+            await self._talk(action)
+        return None
 
     # Asking models
 
     async def _ask(self, role, build):
         self.ui.state("thinking" if role == "actor" else "checking")
-        reply = await self.client.ask(role, build)
+        sent = False
+
+        async def messages():
+            nonlocal sent
+            result = await build()
+            sent = True
+            return result
+
+        try:
+            reply = await self._unless_news(self.client.ask(role, messages))
+        except Interrupted:
+            if sent:
+                self.cost_known = False  # the provider may charge for what it had written so far
+            raise
         if role == "actor":
             self.replied = self._look()
         if reply.cost is None:
@@ -229,7 +279,7 @@ class Agent:
                 text += ". You already had this closer view, so use what it shows"
             self.notes.append(text)
             self.closer = spot
-            await self.sleep(action.seconds if action.kind == "wait" else .3)
+            await self._unless_news(self.sleep(action.seconds if action.kind == "wait" else .3))
 
     async def _really_done(self, action):
         problem = self.loops.done()
@@ -243,6 +293,7 @@ class Agent:
             self.unproven += 1
             self.notes.append(f"You said done, but a check disagrees: {verdict[1]}")
             return False
+        await self._user(self.ui.quiet())
         if self._overtaken("Your done"):
             return False
         self.ui.log("done", action.text)
@@ -274,7 +325,10 @@ class Agent:
             self.loops.failed = True
             return
         await self._user(self.ui.free())  # never act while the user types or talks
-        if self._overtaken(text) or not await self._allowed(action, text) or self._overtaken(text):
+        if self._overtaken(text) or not await self._allowed(action, text):
+            return
+        await self._user(self.ui.quiet())  # the approval can have taken a while
+        if self._overtaken(text):
             return
         self.ui.state("acting", text)
         try:
@@ -520,6 +574,7 @@ class Agent:
 
     async def _pause(self, reason):
         self.pausing = False
+        self.news.clear()
         await self._user(self.ui.paused(reason))
         if self.hands:
             self.hands.obstacle = None

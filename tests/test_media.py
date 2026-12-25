@@ -1,6 +1,8 @@
 """Pictures and sound from GStreamer test sources. No screen and no microphone."""
 
 import io
+from pathlib import Path
+import tempfile
 import time
 import unittest
 import wave
@@ -11,10 +13,11 @@ try:
     gi.require_version("Gst", "1.0")
     import eyes
     import voice
-    from eyes import Gst, Picture
+    from eyes import GLib, Gst, Picture
 except (ImportError, ValueError) as error:
     raise unittest.SkipTest(f"Run media tests in the GNOME runtime: {error}") from error
 
+from tests.test_hearing import pcm, quiet, voice as speech
 from vision import cells, changed
 
 
@@ -88,6 +91,43 @@ class RecorderTests(unittest.TestCase):
         recorder.cancel()
         self.assertFalse(recorder.live)
         self.assertIsNone(recorder.stop())
+
+    def listen(self, sound, speakers=None, live="", wait=6):
+        """What a microphone that is left on makes of this sound."""
+        with tempfile.TemporaryDirectory() as folder:
+            def source(name, samples):
+                (Path(folder) / name).write_bytes(voice.wav(pcm(samples)))
+                return f"filesrc location={folder}/{name} ! wavparse ! audioconvert{live}"
+            recorder = voice.Recorder(source("microphone", sound), speakers and source("speakers", speakers))
+            news = []
+            recorder.listen(lambda: news.append("begins"), news.append, lambda why: news.append(why))
+            self.assertEqual((recorder.live, recorder.speaking), (True, False))
+            end = time.monotonic() + wait
+            while recorder.live and time.monotonic() < end:
+                GLib.MainContext.default().iteration(False)
+                time.sleep(.005)
+            recorder.cancel()
+        return news
+
+    def test_left_on(self):
+        begins, sound, lost = self.listen(quiet(1) + speech(1) + quiet(1.5))
+        self.assertEqual((begins, lost), ("begins", "The microphone is gone."))
+        with wave.open(io.BytesIO(sound)) as file:
+            self.assertTrue(1.2 < file.getnframes() / file.getframerate() < 2)
+
+    def test_the_speakers_are_not_the_user(self):
+        """The microphone also hears the speakers, a little later and quieter."""
+        playing = quiet(.3) + speech(1.2, 200) + quiet(.3) + speech(1.2, 150) + quiet(1)
+        echo = [.3 * s for s in quiet(.05) + playing]
+        live = " ! identity sync=true"
+        self.assertIn("begins", self.listen(echo, None, live))
+        self.assertNotIn("begins", self.listen(echo, playing, live, 3.8))
+
+    def test_without_speakers_the_microphone_still_works(self):
+        recorder = voice.Recorder("audiotestsrc is-live=true", "filesrc location=/nonexistent ! wavparse")
+        recorder.listen(None, None, None)
+        self.assertTrue(recorder.live)
+        recorder.cancel()
 
     def test_no_microphone(self):
         recorder = voice.Recorder("filesrc location=/nonexistent ! wavparse")

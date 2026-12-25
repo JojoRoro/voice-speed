@@ -37,7 +37,8 @@ STATES = {
     "idle": ("Ready", "object-select-symbolic"),
     "sharing": ("Waiting for you to share", "video-display-symbolic"),
     "listening": ("Listening", "audio-input-microphone-symbolic"),
-    "hearing": ("Turning speech into text", "audio-input-microphone-symbolic"),
+    "hearing": ("Hearing you", "audio-input-microphone-symbolic"),
+    "writing": ("Turning speech into text", "audio-input-microphone-symbolic"),
     "thinking": ("Thinking", "content-loading-symbolic"),
     "checking": ("Checking progress", "content-loading-symbolic"),
     "acting": ("Acting", "input-mouse-symbolic"),
@@ -52,6 +53,12 @@ SCOPES = ("window", "screen")
 PATIENCE = 90  # seconds until a missing answer to an approval counts as no
 YES = ("yes", "yes please", "ok", "okay", "allow", "allow once", "ja", "ja bitte", "erlauben")
 TALKING = "You started to talk."
+# Said as the whole text, these are for the app and not for the model.
+STOP, PAUSE = ("stop", "stopp"), ("pause", "wait", "warte", "moment")
+CLEAR = ("clear context", "clear the context", "forget everything", "vergiss alles")
+# What speech models make of a cough or a hum. Ignored while the microphone is left on.
+NOTHING = ("", "you", "bye", "hm", "hmm", "mm", "mhm", "uh", "um", "äh", "ähm", "thank you", "thank you very much",
+           "thanks for watching", "thank you for watching", "vielen dank", "untertitel der amaraorgcommunity")
 
 
 def symbol(char):
@@ -89,6 +96,8 @@ class Window(Adw.ApplicationWindow):
         self.floating = False  # KDE keeps our small bar on top, see tools/start.sh
         self.hold = 0.0  # the agent does not act before this time, because the user types or reaches for the bar
         self.talking = None  # task that turns speech into text
+        self.heard = deque()  # (sound, turn) still to be turned into text. No turn if the microphone was left on
+        self.held = None  # the turn in which the talk key was pressed, while it is held
         self.turn = 0  # counts up whenever a spoken answer would mean something else
         self.where = ""
         self._build()
@@ -119,6 +128,9 @@ class Window(Adw.ApplicationWindow):
         settings = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Settings")
         settings.connect("clicked", self.open_settings)
         header.pack_end(settings)
+        self.clear_button = Gtk.Button(label="Clear", tooltip_text="Forget earlier tasks and empty the log")
+        self.clear_button.connect("clicked", self.clear)
+        header.pack_start(self.clear_button)
 
         self.symbol = Gtk.Image(pixel_size=20)
         self.title_label = Gtk.Label(xalign=0, css_classes=["heading"], ellipsize=3)
@@ -162,7 +174,8 @@ class Window(Adw.ApplicationWindow):
         self.entry = Gtk.Entry(hexpand=True, placeholder_text="What should I do?", max_length=2000)
         self.entry.connect("activate", self._submitted)
         self.entry.connect("changed", self._typed)
-        self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text="Talk")
+        self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", css_classes=["talk"],
+                                    tooltip_text="Leave the microphone on and just talk")
         self.mic.connect("toggled", self._mic_toggled)
         self.send = Gtk.Button(label="Start", css_classes=["suggested-action"])
         self.send.connect("clicked", self._submitted)
@@ -237,6 +250,7 @@ class Window(Adw.ApplicationWindow):
         session = self.portal is not None
         self.stop_button.set_sensitive(running or session or self.recorder.live or self.talking is not None)
         self.pause_button.set_visible(running and self.agent is not None)
+        self.clear_button.set_sensitive(bool(self.entries) and not (running and self.agent is None))
         self.scope_choice.set_sensitive(not session and not running)
         self.setup_button.set_visible(not ready)
         self.empty.set_title("What should I do?" if ready else "Set up a model first")
@@ -250,19 +264,22 @@ class Window(Adw.ApplicationWindow):
                                         "Add something" if running else "What should I do?")
         self.send.set_label("Continue" if self.waiting else "Add" if running else "Start")
         self.send.set_sensitive(self.access and ready)
-        self.bar.refresh(running and not self.waiting)
+        self.bar.refresh(running, running and not self.waiting)
 
     def state(self, name, detail=None):
         self.current, self.detail = name, detail
         self._show_state()
 
     def _show_state(self):
-        """The microphone comes first, whatever else happens at the same time."""
+        """Talking comes first, whatever else happens at the same time."""
         name, detail = self.current, self.detail
-        if self.recorder.live:
-            name, detail = "listening", "The microphone is on."
+        if self.recorder.speaking:
+            name, detail = "hearing", "The agent waits until you are done." if self.agent else "Go on."
         elif self.talking:
-            name = "hearing"
+            name = "writing"
+        elif self.recorder.live and name in ("idle", "stopped"):
+            name, detail = "listening", "Just say it. " + ("Still sharing, Stop ends it." if self.portal else
+                                                           "Nothing is shared yet.")
         title, icon = STATES[name]
         self.title_label.set_label(title)
         self.symbol.set_from_icon_name(icon)
@@ -366,12 +383,19 @@ class Window(Adw.ApplicationWindow):
 
     def submit(self, text):
         """Use typed or recognised text. Returns False when it was not accepted."""
-        if text.lower().strip(" .!") in ("stop", "stopp"):
+        words = text.lower().strip(" .!?")
+        if words in STOP:
             self.stop("Stopped by you")
+            return True
+        if words in CLEAR:
+            self.clear()
+            return True
+        if words in PAUSE and self.agent and not self.waiting and not self.approval:
+            self._pause_or_resume()
             return True
         self.hold = 0.0
         if self.approval and text:
-            if text.lower().strip(" .!") in YES:
+            if words in YES:
                 self.log("problem", "Words never count as an approval. Press Allow once.", tell=True)
             else:
                 self.log("request", text)
@@ -400,6 +424,7 @@ class Window(Adw.ApplicationWindow):
     async def _work(self, goal, scope):
         """One task from the request to the result. Stopping cancels it at any point."""
         well, agent, past, result = False, None, [], "It ended early, before it was complete."
+        memory = self.past  # clear() replaces it
         try:
             if not self.portal and not await self._open_session(scope):
                 self.log("session", "Cancelled. Nothing was shared.")
@@ -422,7 +447,7 @@ class Window(Adw.ApplicationWindow):
         finally:
             if agent:
                 steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
-                self.past.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
+                memory.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
             if self.task is asyncio.current_task():  # not when stop() already cleaned up
                 self.turn += 1
                 self.task = self.agent = None
@@ -478,7 +503,7 @@ class Window(Adw.ApplicationWindow):
             if "stop" in self.keys:
                 self.log("session", f"Stop at any time with {self.keys['stop']}."
                          + (f" Allow a shown action with {self.keys['allow']}." if "allow" in self.keys else "")
-                         + (f" Hold {self.keys['talk']} to talk." if "talk" in self.keys
+                         + (f" Hold {self.keys['talk']} to talk, or leave the microphone on." if "talk" in self.keys
                             and settings.roles["speech"] else ""))
             elif scope == "screen" and not await self._confirm(
                     "No stop shortcut", "No key is set for stopping the agent. You can only stop it with the Stop "
@@ -655,7 +680,7 @@ class Window(Adw.ApplicationWindow):
 
     async def ask(self, question):
         self.log("say", question)
-        self.state("asking", "Type your answer below, or press Continue.")
+        self.state("asking", f"{'Say or type' if self.recorder.live else 'Type'} your answer, or press Continue.")
         self.notify_user("The agent has a question", question)
         return await self._answer()
 
@@ -689,20 +714,28 @@ class Window(Adw.ApplicationWindow):
                                    "limits again? You can change them in the settings.", "Continue")
 
     def speaking(self):
-        return self.recorder.live or self.talking is not None
+        return self.recorder.speaking or self.talking is not None
+
+    async def quiet(self):
+        """Wait until the user is done talking and the words are there."""
+        while self.speaking():
+            await asyncio.sleep(.05)
+        if self.hands and self.hands.obstacle == TALKING:
+            self.hands.obstacle = None
 
     async def free(self):
         """Wait until the user is done talking, typing or using the bar."""
-        if self.speaking() or monotonic() < self.hold:
+        await self.quiet()
+        if monotonic() < self.hold:
             self.state("thinking", "Waiting until you are done.")
-        while self.speaking() or monotonic() < self.hold:
+        while monotonic() < self.hold:
             await asyncio.sleep(.1)
+            await self.quiet()
         for _ in range(10):  # KDE needs a moment to give the keyboard back
             if not self.bar.is_active():
                 break
             await asyncio.sleep(.1)
-        if self.hands and self.hands.obstacle == TALKING:
-            self.hands.obstacle = None  # it came right after an action
+        await self.quiet()
 
     def has_focus(self):
         return self.is_active() or self.bar.is_active() or bool(self.approval and self.approval.window.is_active())
@@ -719,50 +752,81 @@ class Window(Adw.ApplicationWindow):
     # Voice
 
     def _mic_toggled(self, button):
-        if button.get_active():
-            self._listen()
-        else:
-            self._heard()
+        """Left on, the microphone waits for a voice. Turning it off sends what was said until then."""
+        if not button.get_active():
+            self._words(self.recorder.stop())
+            return
+        self.recorder.cancel()  # the key could still be held
+        self.held = None
+        try:
+            self.recorder.listen(self._voice, self._words, self._mic_lost)
+        except RuntimeError as error:
+            self._mic_lost(str(error))
+        self._show_state()
 
     def _shortcut(self, name, pressed):
         if name == "allow" and pressed and self.approval and not self.hands.busy:
             self.decide(True)
-        elif name == "talk" and (not pressed or self.store.settings.roles["speech"]):
-            self.mic.set_active(pressed)
-
-    def _listen(self):
-        if self.talking or self.recorder.live:
-            return
-        self.meant_for = self.turn
-        try:
-            self.recorder.start()
-        except RuntimeError as error:
-            self.log("problem", str(error), tell=True)
-            self.mic.set_active(False)
-            return
-        if self.hands and self.hands.busy:
-            self.hands.interrupt(TALKING)  # the keys of the shortcut would mix with the agent's
-        self._show_state()
-
-    def _heard(self):
-        sound = self.recorder.stop()
-        if sound:
-            self.talking = spawn(self._recognise(sound))
-        self._show_state()
-
-    async def _recognise(self, sound):
-        try:
-            text = (await self.client.transcribe(sound)).strip()
-            if not text:
-                self.log("problem", "No speech was recognised.", tell=True)
+        elif name == "talk" and not pressed and self.held is not None:
+            turn, self.held = self.held, None
+            self._words(self.recorder.stop(), turn)
+        elif name == "talk" and pressed and self.store.settings.roles["speech"] and not self.recorder.live:
+            try:
+                self.recorder.start()
+            except RuntimeError as error:
+                self._mic_lost(str(error))
                 return
-            self.entry.set_text(text)  # always shown
-            # Step by step, or when the situation changed meanwhile, the user presses the button.
-            same = self.meant_for == self.turn
-            if text.lower().strip(" .!") in ("stop", "stopp") or same and self.store.settings.mode != "step":
-                self._submitted()
-        except ModelError as error:
-            self.log("problem", str(error), tell=True)
+            self.held = self.turn
+            self._voice()
+
+    def _let_go(self):
+        """Close the microphone and forget what it heard."""
+        self.recorder.cancel()
+        self.held = None
+        self.heard.clear()
+
+    def _mic_lost(self, message):
+        self.log("problem", message, tell=True)
+        self.mic.set_active(False)
+
+    def _voice(self):
+        """The user starts to talk. The agent's hands stop right now, and it waits for the words."""
+        if self.hands:
+            self.hands.interrupt(TALKING)
+        self._show_state()
+
+    def _words(self, sound, turn=None):
+        if sound:
+            self.heard.append((sound, turn))
+            if not self.talking:
+                self.talking = spawn(self._recognise())
+        self._show_state()
+
+    async def _recognise(self):
+        """Turn recordings into text, one after the other, and use the text like typed one."""
+        try:
+            while self.heard:
+                sound, turn = self.heard.popleft()
+                try:
+                    text = (await self.client.transcribe(sound)).strip()
+                except ModelError as error:
+                    self.log("problem", str(error), tell=True)
+                    if turn is None and not error.retry:  # it would fail again after every sentence
+                        self.mic.set_active(False)
+                    continue
+                if turn is None and "".join(c for c in text.lower() if c.isalnum() or c == " ").strip() in NOTHING:
+                    continue
+                if not text:
+                    self.log("problem", "No speech was recognised.", tell=True)
+                    continue
+                opening = self.task if not self.agent else None
+                while opening and self.task is opening and not self.agent:  # the desktop asks what to share
+                    await asyncio.sleep(.1)
+                self.entry.set_text(text)  # always shown
+                # Step by step, or when the situation changed meanwhile, the user presses the button.
+                same = turn is None and (not opening or self.agent) or turn == self.turn
+                if text.lower().strip(" .!?") in STOP or same and self.store.settings.mode != "step":
+                    self._submitted()
         finally:
             if self.talking is asyncio.current_task():
                 self.talking = None
@@ -774,14 +838,33 @@ class Window(Adw.ApplicationWindow):
         if self.current == "paused" and self.waiting:
             self.waiting.set_result("")
         elif self.agent:
-            self.agent.pausing = True
+            self.agent.pause()
             self.detail_label.set_label("Pausing after this step.")
+
+    def clear(self, *_):
+        """Start afresh: forget earlier tasks, the log and a task that still runs. Sharing goes on."""
+        if self.task and not self.agent:
+            return  # the desktop still asks what to share
+        task, self.task, self.agent = self.task, None, None
+        if self.hands:
+            self.hands.interrupt("Cleared by you.")
+        if task:
+            task.cancel()
+            self.turn += 1
+        self.past = deque(maxlen=3)
+        self.entries.clear()
+        self.unshown.clear()
+        self.rows.remove_all()
+        self.money.set_label("")
+        self.bar.forget()
+        self.where = "Still sharing. Press Stop to end it." if self.portal else ""
+        self.state("idle")
 
     def stop(self, reason):
         """End everything now. Input goes first."""
         if self.hands:
             self.hands.stop()
-        self.recorder.cancel()
+        self._let_go()
         self.mic.set_active(False)
         for task in (self.task, self.talking):
             if task:
@@ -806,7 +889,7 @@ class Window(Adw.ApplicationWindow):
         portal, self.portal = self.portal, None
         if portal:
             portal.close()
-        self.recorder.cancel()  # without the portal, letting go of the talk key would go unnoticed
+        self._let_go()  # without the portal, the end of the talk key would go unnoticed
         self.mic.set_active(False)
         self.scope, self.keys = None, {}
         self._compact(False)
@@ -833,7 +916,7 @@ class Window(Adw.ApplicationWindow):
         if self.scope == "screen" and not settings.whole_screen:
             self.stop("Whole-screen control was turned off")
         if self.recorder.live and not settings.roles["speech"]:
-            self.recorder.cancel()
+            self._let_go()
             self.mic.set_active(False)
         if self.hands:
             self.hands.speed, self.hands.delay = settings.pointer_speed, settings.typing_delay / 1000
@@ -874,8 +957,8 @@ class Window(Adw.ApplicationWindow):
     def _show_access(self, *_):
         dialog = Adw.AlertDialog(
             heading="About this app’s access",
-            body=f"{self.details}\n\nThe network reaches the providers you set up. Sound is only for the microphone "
-                 "while you talk. Your screen, mouse and keyboard are only available while you share them, and you "
+            body=f"{self.details}\n\nThe network reaches the providers you set up. Sound is for the microphone, "
+                 "only while you talk or leave it on. Your screen, mouse and keyboard are only available while you share them, and you "
                  "are asked every time.\n\nCheck from outside the app with\n"
                  f"flatpak info --show-permissions {APP_ID}")
         dialog.add_response("ok", "Close")

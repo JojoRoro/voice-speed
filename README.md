@@ -39,7 +39,19 @@ A judge model that checks progress, a planner for when the main model is stuck, 
 
 While something is shared, a small bar at the top of the screen takes the place of the window. It shows what the agent is doing and what it says, with buttons to talk, type, pause, show the full window with the log, and stop. Drag it wherever you like. The agent cannot see the bar, and its own clicks pass through to what is below.
 
-Talk or type at any time. The agent waits until you are done, drops what it was about to do and goes on with what you said. It also remembers your last three tasks until the app closes, so "no, the other one" works after a stop.
+The agent remembers your last three tasks until the app closes, so "no, the other one" works after a stop. **Clear** in the window, or the bin on the bar, forgets them, empties the log and drops a task that still runs. Sharing goes on.
+
+## Talking
+
+With a speech model set up, press the microphone button once and leave it on. Then just talk:
+
+- As soon as you start, the agent's mouse and keyboard stop. When you pause for about a second, your words are turned into text. A request that is still running is dropped, and the agent goes on with what you said. If nothing runs, your words start a new task.
+- While you say nothing, nothing happens and no sound leaves your computer. The app itself notices when there is a voice.
+- What your speakers play is taken out of the microphone's sound, so a video should not count as you. Someone else in the room does, so turn the microphone off for a conversation.
+- "Stop", "pause" and "clear the context" work at once, without the model.
+- Stopping always turns the microphone off, and it is never on when the app opens.
+
+In a noisy room, hold Meta+Shift+Space while you talk instead. With **Ask before every action**, your words wait in the text field until you press the button.
 
 Without the script from `start.sh`, the app keeps its normal window. To keep that one visible, open its menu with Alt+F3 and choose **More Actions → Keep Above Others**.
 
@@ -58,7 +70,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 - A model could use a terminal, browser or settings window that is visible on the shared screen.
 - Your provider receives pictures of everything you share, what you ask, and notes about your last tasks if it worked on those too. The app names each provider before anything is sent to it for the first time.
 - With one window shared, the agent can only look, because keys and clicks could land in other windows.
-- One screen at a time. The microphone listens only while you hold the shortcut or the button is on.
+- One screen at a time. The microphone is only open while you hold the shortcut or its button is on.
 
 ## Permissions
 
@@ -66,7 +78,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 | --- | --- |
 | Network | Reaches the providers you set up |
 | Wayland | Shows the window |
-| PulseAudio | Records the microphone while you talk. Flatpak has no narrower permission for this |
+| PulseAudio | Opens the microphone, and listens to the speakers to take their sound out again while it is left on. Flatpak has no narrower permission for this |
 
 Pictures, mouse and keyboard come only through your desktop's sharing dialog. There is no access to files, other apps, devices or the accessibility bus. Network access would also open a way to X11 programs, so the app gives that up when it starts. If any of this looks different, it refuses to share. Compare for yourself with `flatpak info --show-permissions io.github.JojoRoro.VoiceSpeed`.
 
@@ -92,4 +104,5 @@ No test uses a real provider or a real microphone.
 - Pictures: [eyes.py](src/eyes.py) and [vision.py](src/vision.py)
 - Network and keys: [models.py](src/models.py), [address.py](src/address.py) and [store.py](src/store.py)
 - Desktop permissions: [portal.py](src/portal.py) and [access.py](src/access.py)
-- Interface: [main.py](src/main.py), [bar.py](src/bar.py), [settings_ui.py](src/settings_ui.py) and [voice.py](src/voice.py)
+- Interface: [main.py](src/main.py), [bar.py](src/bar.py), [settings_ui.py](src/settings_ui.py)
+- Microphone: [voice.py](src/voice.py) records, and [hearing.py](src/hearing.py) finds out when somebody speaks

@@ -16,7 +16,7 @@ window.controls > box { background: @window_bg_color; color: @window_fg_color; b
     border: 1px solid alpha(@window_fg_color, .18); padding: 7px; }
 .orb { min-width: 34px; min-height: 34px; border-radius: 17px; background: @accent_bg_color; color: @accent_fg_color; }
 .orb.idle, .orb.stopped, .orb.sharing { background: alpha(@window_fg_color, .12); color: @window_fg_color; }
-.orb.listening, .orb.hearing, .talk:checked { background: @error_bg_color; color: @error_fg_color; }
+.orb.hearing, .orb.writing, .talk:checked { background: @error_bg_color; color: @error_fg_color; }
 .stop, .stop:disabled { background: @error_bg_color; color: @error_fg_color; }
 .orb.waiting, .orb.asking, .orb.paused { background: @warning_bg_color; color: @warning_fg_color; }
 """
@@ -46,17 +46,19 @@ class Bar(Gtk.Window):
         words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
         words.append(title)
         words.append(self.detail)
-        self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text="Talk",
+        self.mic = Gtk.ToggleButton(icon_name="audio-input-microphone-symbolic", tooltip_text=window.mic.get_tooltip_text(),
                                     css_classes=["circular", "flat", "talk"])
         self.keyboard = Gtk.ToggleButton(icon_name="input-keyboard-symbolic", tooltip_text="Type",
                                          css_classes=["circular", "flat"])
         self.pause = Gtk.Button(css_classes=["circular", "flat"])
+        self.clear = Gtk.Button(icon_name="user-trash-symbolic", css_classes=["circular", "flat"],
+                                tooltip_text=window.clear_button.get_tooltip_text())
         self.full = Gtk.Button(icon_name="view-list-symbolic", tooltip_text="Show or hide the window with the log",
                                css_classes=["circular", "flat"])
         self.stop = Gtk.Button(icon_name="media-playback-stop-symbolic", tooltip_text="Stop and end sharing",
                                css_classes=["circular", "stop"])
         top = Gtk.Box(spacing=4)
-        for widget in (self.orb, words, self.mic, self.keyboard, self.pause, self.full, self.stop):
+        for widget in (self.orb, words, self.mic, self.keyboard, self.pause, self.clear, self.full, self.stop):
             top.append(widget)
         self.orb.set_margin_end(6)
 
@@ -84,6 +86,7 @@ class Bar(Gtk.Window):
                 (window.mic, "active", self.mic, both), (window.mic, "visible", self.mic, start),
                 (window.pause_button, "visible", self.pause, start),
                 (window.stop_button, "sensitive", self.stop, start),
+                (window.clear_button, "sensitive", self.clear, start),
                 (window.entry, "text", self.entry, both), (window.entry, "placeholder-text", self.entry, start),
                 (window.send, "label", self.send, start), (window.send, "sensitive", self.send, start)):
             source.bind_property(name, target, name, flags)
@@ -91,14 +94,14 @@ class Bar(Gtk.Window):
         window.pause_button.bind_property("label", self.pause, "icon-name", start, lambda _b, label: (
             "media-playback-start-symbolic" if label == "Resume" else "media-playback-pause-symbolic"))
         for mine, theirs in ((self.stop, window.stop_button), (self.pause, window.pause_button),
-                             (self.send, window.send)):
+                             (self.clear, window.clear_button), (self.send, window.send)):
             mine.connect("clicked", lambda _b, button: button.emit("clicked"), theirs)
         self.full.connect("clicked", lambda *_: window.set_visible(False) if window.get_visible() else window.present())
         self.entry.connect("activate", lambda *_: window.entry.emit("activate"))
         window.entry.connect_after("activate", self._sent)
         window.send.connect_after("clicked", self._sent)
         self.keyboard.connect("toggled", self._keyboard)
-        for button in (self.mic, self.keyboard, self.pause, self.full, self.stop, self.send):
+        for button in (self.mic, self.keyboard, self.pause, self.clear, self.full, self.stop, self.send):
             button.set_focus_on_click(False)
 
         motion = Gtk.EventControllerMotion()
@@ -126,8 +129,9 @@ class Bar(Gtk.Window):
         self.detail.set_label(detail)
         self.detail.set_tooltip_text(detail)
 
-    def refresh(self, alone):
+    def refresh(self, running, alone):
         """`alone`: the agent works and needs nothing, so the text field stays away unless it is wanted."""
+        self.clear.set_visible(not running)
         self.keyboard.set_visible(alone)
         self.line.set_visible(not alone or self.keyboard.get_active() or bool(self.entry.get_text()))
 
@@ -145,6 +149,10 @@ class Bar(Gtk.Window):
         tall = self.message.measure(Gtk.Orientation.VERTICAL, WIDTH - 40)[1] > TALLEST
         self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC if tall else Gtk.PolicyType.EXTERNAL)
         self.scroller.get_vadjustment().set_value(0)
+
+    def forget(self):
+        self._step = ""
+        self.say("say", "")
 
     def through(self, on):
         """Let clicks pass to the windows below while the agent acts. It cannot see the bar and may aim there."""

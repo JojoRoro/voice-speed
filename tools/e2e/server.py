@@ -2,7 +2,8 @@
 
 Usage: server.py PORT_FILE SCRIPT_JSON LOG. The script is a list of actions for the main model. A "find" colour
 in an action is replaced by the position of that colour, in the closer view if the action has that "view". "delay" is
-in seconds. A string is sent as it is. Judge and planner replies are fixed.
+in seconds. A string is sent as it is. Judge and planner replies are fixed. For voice the script is an object with
+"actions" and "heard", the texts of the recordings.
 """
 
 import base64
@@ -17,7 +18,9 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf
 
 port_file, script_file, log_file = sys.argv[1:4]
-script = json.load(open(script_file))
+script, heard = json.load(open(script_file)), []
+if isinstance(script, dict):
+    script, heard = script["actions"], script["heard"]
 log = open(log_file, "a", buffering=1)
 
 
@@ -61,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path.endswith("/transcriptions"):
             print("audio", len(body), file=log)
-            self.reply(json.dumps({"text": "Press the button"}).encode())
+            self.reply(json.dumps({"text": heard.pop(0) if heard else "Press the button"}).encode())
             return
         request = json.loads(body)
         system, user = request["messages"]

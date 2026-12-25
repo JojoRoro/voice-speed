@@ -26,13 +26,22 @@ main.prepare(APP)
 
 
 class FakeRecorder:
-    live = False
+    live = speaking = False
 
     def start(self):
-        self.live = True
+        self.live = self.speaking = True
+
+    def listen(self, begins, ends, lost):
+        self.live, self.begins, self.ends, self.lost = True, begins, ends, lost
+
+    def say(self, begin):
+        """Somebody starts or ends to talk while the microphone is left on."""
+        self.speaking = begin
+        self.begins() if begin else self.ends(b"sound")
 
     def stop(self):
-        sound, self.live = b"sound" if self.live else None, False
+        sound = b"sound" if self.speaking else None
+        self.live = self.speaking = False
         return sound
 
     cancel = stop
@@ -178,8 +187,8 @@ class WindowTests(unittest.TestCase):
             question = asyncio.ensure_future(self.window._answer())
             await asyncio.sleep(0)
             self.window.client.transcribe = transcribe
-            self.window.mic.set_active(True)
-            self.window.mic.set_active(False)
+            self.window._shortcut("talk", True)
+            self.window._shortcut("talk", False)
             await asyncio.wait({self.window.talking})
             await asyncio.sleep(0)
             return question.result() if question.done() else None
@@ -208,8 +217,8 @@ class WindowTests(unittest.TestCase):
                 self.window.turn += 2  # what a task does when it starts and ends
                 return "Do it again"
             self.window.client.transcribe = transcribe
-            self.window.mic.set_active(True)
-            self.window.mic.set_active(False)
+            self.window._shortcut("talk", True)
+            self.window._shortcut("talk", False)
             await asyncio.wait({self.window.talking})
         self.run_(job())
         self.assertIsNone(self.window.task)
@@ -249,7 +258,7 @@ class WindowTests(unittest.TestCase):
 
         async def job():
             self.window.portal = SimpleNamespace(close=lambda: closed.append("portal"))
-            self.window.hands = SimpleNamespace(stop=lambda: closed.append("hands"), busy=False)
+            self.window.hands = SimpleNamespace(stop=lambda: closed.append("hands"), busy=False, interrupt=lambda _: None)
             self.window.eyes = SimpleNamespace(stop=lambda: closed.append("eyes"))
             self.window.scope = scope
             self.window.submit("Do something")
@@ -332,11 +341,16 @@ class WindowTests(unittest.TestCase):
         window.log("say", "I found it")
         window.log("result", "Done.")
         self.assertEqual((bar.message.get_label(), bar.scroller.get_visible()), ("I found it", True))
+        window.state("idle")
         bar.mic.set_active(True)
         self.assertTrue(window.recorder.live)
-        self.assertTrue(bar.orb.has_css_class("listening"))
-        window.state("thinking")  # does not hide that the microphone is on
-        self.assertEqual((window.current, window.title_label.get_label()), ("thinking", "Listening"))
+        self.assertEqual(window.title_label.get_label(), "Listening")
+        window.state("thinking")
+        self.assertEqual(window.title_label.get_label(), "Thinking")
+        window.recorder.say(True)
+        self.assertTrue(bar.orb.has_css_class("hearing"))
+        window.state("checking")  # does not hide that somebody talks
+        self.assertEqual((window.current, window.title_label.get_label()), ("checking", "Hearing you"))
         window.recorder.cancel()
         window.task = window.agent = SimpleNamespace(cancel=lambda: None)
         window.refresh()
@@ -366,7 +380,141 @@ class WindowTests(unittest.TestCase):
         self.run_(waits(lambda: window.entry.set_text("No, the"), lambda: window.entry.set_text("")))
         self.run_(waits(lambda: window._touched(.4), lambda: None))
         window.client.transcribe = lambda _sound: asyncio.sleep(.1, "")
-        self.run_(waits(lambda: window.mic.set_active(True), lambda: window.mic.set_active(False)))
+        self.run_(waits(lambda: window._shortcut("talk", True), lambda: window._shortcut("talk", False)))
+        window.mic.set_active(True)
+        self.run_(asyncio.wait_for(window.free(), .1))  # the microphone alone is no reason
+        self.run_(waits(lambda: window.recorder.say(True), lambda: window.recorder.say(False)))
+
+    def hear(self, *texts):
+        """Say something while the microphone is left on."""
+        answers = list(texts)
+
+        async def transcribe(_sound):
+            await asyncio.sleep(0)
+            if isinstance(answers[0], Exception):
+                raise answers.pop(0)
+            return answers.pop(0)
+
+        async def job():
+            self.window.client.transcribe = transcribe
+            for _ in texts:
+                self.window.recorder.say(True)
+                self.window.recorder.say(False)
+            while self.window.talking:
+                await asyncio.sleep(.01)
+        self.run_(job())
+
+    def test_the_microphone_can_be_left_on(self):
+        window, told = self.window, []
+        window.mic.set_active(True)
+        window.hands = SimpleNamespace(interrupt=told.append, stop=lambda: None, obstacle=None, busy=False)
+        window.agent = SimpleNamespace(tell=told.append, pause=lambda: told.append("pausing"))
+        window.task = SimpleNamespace(cancel=lambda: told.append("cancelled"))
+        window.recorder.say(True)
+        self.assertEqual(told, [main.TALKING])  # the hands stop before anything is understood
+        window.recorder.speaking = False
+        told.clear()
+        self.hear("No, the other one", "Thank you.", " ", "and then the last")
+        self.assertEqual([t for t in told if t != main.TALKING], ["No, the other one", "and then the last"])
+        self.assertEqual((window.recorder.live, self.logged("problem")), (True, []))
+        self.hear("Wait!")
+        self.assertEqual(told[-1], "pausing")
+        # In step by step mode the button decides.
+        self.settings.mode = "step"
+        self.hear("Go on")
+        self.assertEqual((told[-1], window.entry.get_text()), (main.TALKING, "Go on"))
+        self.settings.mode = "supervised"
+        # The key does nothing now, so that letting go of it does not turn the microphone off.
+        window._shortcut("talk", True)
+        window._shortcut("talk", False)
+        self.assertTrue(window.recorder.live and window.mic.get_active())
+        self.hear(main.ModelError("Busy.", retry=True), main.ModelError("The key is wrong."))
+        self.assertEqual((window.recorder.live, window.mic.get_active()), (False, False))
+        self.assertEqual(self.logged("problem"), ["Busy.", "The key is wrong."])
+        window.mic.set_active(True)
+        self.hear("Stop.")
+        self.assertEqual((window.current, window.recorder.live, told[-1]), ("stopped", False, "cancelled"))
+
+    def test_turning_the_microphone_off_sends_the_last_words(self):
+        async def job():
+            self.window.client.transcribe = lambda _sound: asyncio.sleep(0, "Open it")
+            self.window.mic.set_active(True)
+            self.window.recorder.say(True)
+            self.window.mic.set_active(False)
+            await asyncio.wait({self.window.talking})
+        self.window.access = False  # nothing starts, so the text stays
+        self.run_(job())
+        self.assertEqual(self.window.entry.get_text(), "Open it")
+
+    def test_a_lost_microphone(self):
+        self.window.mic.set_active(True)
+        self.window.recorder.live = False
+        self.window.recorder.lost("The microphone is gone.")
+        self.assertEqual((self.window.mic.get_active(), self.logged("problem")), (False, ["The microphone is gone."]))
+
+    def test_words_while_the_desktop_asks_what_to_share(self):
+        window, told = self.window, []
+
+        async def job(agent):
+            window.task = SimpleNamespace(cancel=lambda: None)
+            window.client.transcribe = lambda _sound: asyncio.sleep(0, "and close it")
+            window.mic.set_active(True)
+            window.recorder.say(True)
+            window.recorder.say(False)
+            await asyncio.sleep(.15)
+            self.assertIsNotNone(window.talking)
+            window.agent = agent
+            window.task = window.task if agent else None
+            await asyncio.wait({window.talking})
+        self.run_(job(SimpleNamespace(tell=told.append)))
+        self.assertEqual((told, window.entry.get_text()), (["and close it"], ""))
+        window.agent = None
+        window.mic.set_active(False)
+        self.run_(job(None))  # cancelled there, so nothing starts by itself
+        self.assertEqual((window.task, window.entry.get_text()), (None, "and close it"))
+
+    def test_clear(self):
+        window = self.window
+        window.refresh()
+        self.assertFalse(window.clear_button.get_sensitive())
+        self.open("screen")
+        self.assertTrue(window.past and window.entries and window.clear_button.get_sensitive())
+        window.clear_button.emit("clicked")
+        self.assertEqual((len(window.past), window.entries, self.rows(), window.bar.message.get_label()), (0, [], 0, ""))
+        self.assertIsNotNone(window.portal)  # sharing goes on
+        self.assertEqual((window.current, window.stack.get_visible_child()), ("idle", window.empty))
+        self.assertFalse(window.clear_button.get_sensitive())
+        self.open("screen")
+        self.assertEqual(self.earlier, [])
+
+    def test_clear_ends_a_running_task(self):
+        window, ended = self.window, []
+
+        class EndlessAgent:
+            notes = []
+
+            def __init__(self, *_):
+                pass
+
+            async def run(self):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ended.append(True)
+
+        async def job():
+            window.portal = SimpleNamespace(close=lambda: self.fail("still shared"))
+            window.submit("Do something")
+            task = window.task
+            self.assertFalse(window.clear_button.get_sensitive())  # until the agent works
+            await asyncio.sleep(.05)
+            window.submit("Clear the context.")
+            await asyncio.wait({task})
+            window.portal = None
+        with patch.object(main, "Agent", EndlessAgent):
+            self.run_(job())
+        self.assertEqual((ended, len(window.past), window.entries, window.current, window.task),
+                         ([True], 0, [], "idle", None))
 
     def test_new_words_while_an_approval_waits(self):
         told = []

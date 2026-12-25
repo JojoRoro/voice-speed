@@ -24,8 +24,8 @@ plan = json.loads(os.environ["PLAN"])
 
 
 def activate(app):
-    # Never a real microphone. "talk" sends a test tone instead.
-    window = app_main.Window(app, recorder=Recorder("audiotestsrc is-live=true"))
+    # Never a real microphone. "talk" sends a test tone instead, "ears" uses the virtual one of the hidden desktop.
+    window = app_main.Window(app, recorder=None if plan.get("ears") else Recorder("audiotestsrc is-live=true", None))
     settings = window.store.settings
     if not settings.providers and plan.get("show") != "start":
         server = Provider("Fake", f"http://127.0.0.1:{plan['port']}/v1")
@@ -88,6 +88,12 @@ def activate(app):
         for at, pressed in ((1200, True), (2400, False)):
             GLib.timeout_add(at, lambda pressed=pressed: window._shortcut("talk", pressed) or print(
                 "STATE", window.current, window.detail_label.get_label(), flush=True) or False)
+    elif plan.get("ears"):
+        GLib.timeout_add(1200, lambda: window.mic.set_active(True) or False)
+        GLib.timeout_add(int(plan["ears"] * 1000), lambda: app.quit() or False)
+        window.recorder.listen = lambda begins, ends, lost, listen=window.recorder.listen: listen(
+            lambda: print("VOICE", window.current, flush=True) or begins(),
+            lambda sound: print("WORDS", len(sound), window.recorder._echo, flush=True) or ends(sound), lost)
     elif plan.get("show") == "settings":
         GLib.timeout_add(1200, lambda: window.open_settings() or False)
         GLib.timeout_add(6000, lambda: app.quit() or False)
@@ -96,7 +102,8 @@ def activate(app):
     else:
         GLib.timeout_add(1200, begin)
     GLib.timeout_add(100, watch)
-    GLib.timeout_add(500, finished)
+    if not plan.get("ears"):
+        GLib.timeout_add(500, finished)
     if plan.get("stop_after"):
         GLib.timeout_add(int(plan["stop_after"] * 1000), lambda: window.stop("Stopped by the test") or False)
 

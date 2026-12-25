@@ -55,7 +55,7 @@ class World:
         self.script = [s if isinstance(s, str) else json.dumps(s) for s in script]
         self.judge, self.planner = list(judge or ()), planner
         self.events, self.lines, self.stories, self.asked, self.approvals = [], [], [], [], []
-        self.spots, self.waits, self.on_free, self.talk = [], 0, None, False
+        self.spots, self.waits, self.on_free, self.on_quiet, self.talk = [], 0, None, None, False
         self.now, self.dead, self.on_event, self.on_sleep = 0.0, False, None, None
         self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
         self.latest, self.pointer = Picture(0), (500, 500)
@@ -118,6 +118,10 @@ class World:
     async def more(self, reached):
         self.asked.append(reached)
         return self.go_on
+
+    async def quiet(self):
+        if self.on_quiet:
+            self.on_quiet()
 
     async def free(self):
         self.waits += 1
@@ -535,9 +539,50 @@ class CorrectionTests(unittest.TestCase):
 
     def test_pause_comes_before_the_decided_action(self):
         world = World(click(), DONE)
-        world.on_free = lambda: setattr(world.agent, "pausing", True)
+        world.on_free = world.agent.pause
         world.run()
         self.assertEqual((world.events, world.logged("paused")), ([], ["Paused by you."]))
+
+    def test_new_words_end_the_request_at_once(self):
+        for judge in (None, ['{"verdict":"progress","reason":"ok"}']):
+            role = "judge" if judge else "actor"
+            world = World(DONE, DONE, judge=judge)
+            ask, ended = world.ask, []
+
+            async def endless(asked, build=None):
+                if asked != role or ended:
+                    return await ask(asked, build)
+                await build()
+                asyncio.get_running_loop().call_soon(world.agent.tell, "The other tab")
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ended.append(True)
+            world.ask = endless
+            self.assertEqual(world.run(), "Finished")
+            self.assertEqual(ended, [True])
+            self.assertIn("The user adds: The other tab\n- What you were about to do was dropped", world.stories[-1][1])
+            self.assertFalse(world.agent.cost_known)
+
+    def test_pause_and_words_end_a_wait(self):
+        world = World({"action": "wait", "seconds": 10}, {"action": "wait", "seconds": 10}, DONE)
+        real = world.agent.sleep
+
+        async def sleep(seconds):
+            if seconds == 10:
+                (world.agent.tell("Go on") if len(world.stories) == 1 else world.agent.pause())
+                await asyncio.Event().wait()
+            await real(seconds)
+        world.agent.sleep = sleep
+        world.run()
+        self.assertEqual((len(world.stories), world.logged("paused")), (3, ["Paused by you."]))
+
+    def test_nothing_is_decided_while_the_user_talks(self):
+        for reply in (DONE, {"action": "ask", "text": "Which one?"}, {"action": "say", "text": "Now"}, "Hm."):
+            world = World(reply, DONE)
+            world.on_quiet = lambda: len(world.stories) == 1 and world.agent.tell("The other tab")
+            world.run()
+            self.assertEqual((len(world.stories), world.asked, world.logged("say"), world.logged("problem")), (2, [], [], []))
 
     def test_talking_interrupts_without_a_pause(self):
         world = World(click(), click(), DONE)
@@ -550,6 +595,20 @@ class CorrectionTests(unittest.TestCase):
         world.run()
         self.assertEqual((world.events, world.logged("paused")), (PRESSES, []))
         self.assertIn("interrupted. You started to talk.", world.stories[1][1])
+
+    def test_a_step_cut_short_by_words_is_no_failure(self):
+        for words, replies in (("That is enough", 2), (None, 3)):  # without words it may just have been a cough
+            world = World(click(), DONE, DONE)
+
+            def talk(seconds, world=world, words=words):
+                if seconds == .35 and world.waits == 1:
+                    world.talk = True
+                    world.hands.interrupt("You started to talk.")
+                    if words:
+                        world.on_quiet = lambda: len(world.stories) == 1 and not world.agent.told and world.agent.tell(words)
+            world.on_sleep = talk
+            world.run()
+            self.assertEqual(len(world.stories), replies)
 
 
 class LimitTests(unittest.TestCase):
