@@ -592,7 +592,7 @@ class Window(Adw.ApplicationWindow):
         self.log("session", "Sharing your whole screen. The agent can use mouse and keyboard." if self.hands else
                  "Sharing one window. The agent can only look, because keys and clicks could land in other windows.")
         if not self.floating:
-            self.log("session", "Open the app with the newest start.sh to get a small bar that stays on top instead "
+            self.log("session", "Open the app from the application menu to get a small bar that stays on top instead "
                                 "of this window. It needs KDE Plasma 6.6.")
         return True
 

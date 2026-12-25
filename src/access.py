@@ -50,7 +50,7 @@ def permissions(text, environ, a11y_socket, x11_out):
     ok = (report["Application"]["name"] == APP_ID and context == ALLOWED and proxied and not extra
           and not accessibility and not environ.get("DISPLAY") and x11_out)
     lines.append("Access to other apps is restricted" if proxied else "Restrictions could not be verified")
-    lines.append("Accessibility access is on. Start the app with start.sh to turn it off." if accessibility
+    lines.append("Accessibility access is on. Run update.sh once, then open the app from the application menu." if accessibility
                  else "No accessibility access")
     lines.append("X11 is blocked" if x11_out else "X11 could not be blocked. This needs Linux 6.12 or newer.")
     return ok, "\n".join(lines)

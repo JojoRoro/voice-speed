@@ -1,9 +1,10 @@
 #!/bin/sh
-# Owner-run. Installs the newest build of a release channel over whatever is installed now.
+# Owner-run. Installs the app, or the newest build of a release channel over whatever is installed now, and puts it
+# into the application menu.
 # Settings and keys stay, in both directions.
 #   sh update.sh            the normal release
 #   sh update.sh preview    the newest features, tested less
-# It also replaces start.sh and update.sh in the folder where this file is.
+# It also replaces this file, and start.sh if that is next to it.
 set -eu
 case "${1:-normal}" in
 normal) from=latest/download ;;
@@ -25,7 +26,9 @@ if ! LC_ALL=C flatpak install --user --noninteractive --bundle voice-speed-x86_6
     echo "You already have the newest build of this channel."
 fi
 for file in start.sh update.sh; do
+    [ -e "$here/$file" ] || continue
     cp "$file" "$here/$file.new"
     mv "$here/$file.new" "$here/$file" # in one step, because this file is still running
 done
-echo "Done. If Voice Speed is open, close it. Then open it with: sh $here/start.sh"
+sh ./start.sh --install
+echo "If it is open, close it and open it again."

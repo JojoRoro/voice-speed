@@ -101,12 +101,13 @@ jobs:
 
           Built from $GITHUB_SHA. Each push to main replaces these files.
 
-              flatpak install --user --bundle voice-speed-x86_64.flatpak
-              sh start.sh
+          Download \`update.sh\` from the files below and run it once. Then open Voice Speed from your application menu.
 
-          To update later, run \`sh update.sh preview\`. To go back to the normal release, run \`sh update.sh\`.
+              sh update.sh preview
 
-          While the app is open, start.sh turns your desktop's pointer blue. It restores your theme on close.
+          To update later, run it again. To go back to the normal release, run \`sh update.sh\`.
+
+          While the app is open, your desktop's pointer is blue. Your own theme comes back when you close it.
           NOTES
           if gh release view preview > /dev/null 2>&1; then
             gh release upload preview dist/* --clobber
@@ -135,11 +136,12 @@ jobs:
           cat > notes.md <<NOTES
           For KDE Plasma on Wayland, x86_64 only. You need an AI model from a provider such as OpenRouter, or a local one. Start with [First steps](https://github.com/JojoRoro/voice-speed/blob/$GITHUB_REF_NAME/README.md#first-steps).
 
-              flatpak install --user --bundle voice-speed-x86_64.flatpak
-              sh start.sh
+          Download \`update.sh\` from the files below and run it once. Then open Voice Speed from your application menu.
 
-          To update later, run \`sh update.sh\`. To try the newest features, run \`sh update.sh preview\`. Settings and keys stay when you switch.
+              sh update.sh
 
-          While the app is open, start.sh turns your desktop's pointer blue. It restores your theme on close.
+          To update later, run it again. To try the newest features, run \`sh update.sh preview\`. Settings and keys stay when you switch.
+
+          While the app is open, your desktop's pointer is blue. Your own theme comes back when you close it.
           NOTES
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "Voice Speed ${GITHUB_REF_NAME#v}" --notes-file notes.md

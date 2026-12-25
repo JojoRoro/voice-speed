@@ -8,16 +8,15 @@ The model cannot do anything else. The app runs in a Flatpak sandbox without acc
 
 ## Install
 
-You need KDE Plasma on Wayland, Linux 6.12 or newer and an x86_64 computer. Download `voice-speed-x86_64.flatpak`, `start.sh` and `update.sh` from the [latest release](https://github.com/JojoRoro/voice-speed/releases/latest), then run these in your download folder:
+You need KDE Plasma on Wayland, Linux 6.12 or newer and an x86_64 computer. Download [update.sh](https://github.com/JojoRoro/voice-speed/releases/latest/download/update.sh) and run it once in your download folder:
 
 ```sh
-flatpak install --user --bundle voice-speed-x86_64.flatpak
-sh start.sh
+sh update.sh
 ```
 
-Flatpak offers to download the GNOME 50 runtime if you do not have it.
+It downloads the app, checks and installs it, and adds it to your application menu. Flatpak also downloads the GNOME 50 runtime if you do not have it. From then on, open **Voice Speed** from the menu like any other app, or pin it to your taskbar.
 
-Always open the app with [start.sh](tools/start.sh). It leaves out the accessibility access that Flatpak normally adds, and the app refuses to share anything with it. The script also turns the pointer blue until the app closes. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If it ever stays blue, run `start.sh` again and close the app, or run `plasma-apply-cursortheme breeze_cursors`.
+The menu entry opens the app through a small script, [start.sh](tools/start.sh), which `update.sh` puts into `~/.local/share/voice-speed`. It leaves out the accessibility access that Flatpak normally adds, and the app refuses to share anything with it. The script also turns the pointer blue until the app closes. A desktop has only one pointer, so yours is blue too, and blue does not mean the agent is acting. If it ever stays blue, open the app again and close it, or run `plasma-apply-cursortheme breeze_cursors`.
 
 On KDE Plasma 6.6 or newer, `start.sh` also gives KDE's window manager a small script until the app closes. It keeps the control bar on top, leaves this app's windows out of shared pictures and returns the keyboard to the window you were using. A sandboxed app cannot do that itself. The script is in `start.sh`, and it changes no other window.
 
@@ -25,6 +24,7 @@ To remove the app and its data:
 
 ```sh
 flatpak uninstall --user --delete-data io.github.JojoRoro.VoiceSpeed
+rm -r ~/.local/share/voice-speed ~/.local/share/applications/io.github.JojoRoro.VoiceSpeed.desktop
 ```
 
 ## Update
@@ -36,7 +36,7 @@ sh update.sh            # the normal release
 sh update.sh preview    # the newest features
 ```
 
-[update.sh](tools/update.sh) works in both directions, so you can try the preview and go back. Your settings and keys stay. Settings that only the preview knows are kept in the file for the next time. It also replaces `start.sh` and itself. **About this app's access** in the menu shows the version you have.
+[update.sh](tools/update.sh) works in both directions, so you can try the preview and go back. Your settings and keys stay. Settings that only the preview knows are kept in the file for the next time. Close and open the app after an update. **About this app's access** in the menu shows the version you have.
 
 ## First steps
 
