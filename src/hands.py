@@ -14,6 +14,7 @@ from actions import MODIFIERS, character, keysym
 
 LEFT, RIGHT = 0x110, 0x111
 STEP = .016  # seconds between pointer positions
+HOLD = .015  # seconds that a key stays down
 NEAR = 6  # the pointer counts as being at a place within this distance
 
 
@@ -185,7 +186,7 @@ class Hands:
 
     async def type(self, text):
         for char in text:
-            await self._tap(self._symbol(char))
+            await self._tap(self._symbol(char), min(HOLD, self.delay))  # a fast pace needs short presses too
             await self._sleep(self.delay)
 
     async def press(self, keys):
@@ -197,10 +198,10 @@ class Hands:
         finally:
             self._release()
 
-    async def _tap(self, symbol):
+    async def _tap(self, symbol, hold=HOLD):
         try:
             self._down("NotifyKeyboardKeysym", symbol)
-            await self._sleep(.015)
+            await self._sleep(hold)
             self._up("NotifyKeyboardKeysym", symbol)
         finally:
             if ("NotifyKeyboardKeysym", symbol) in self.held:

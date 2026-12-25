@@ -515,13 +515,16 @@ class Agent:
         """False when it ended early at a line break. That is the same as Enter, which can do anything."""
         parts = re.findall(r"\n|[^\n]{1,12}", text)
         line = self._look()  # the screen when this line began, or right before the last line break
+        before, since = line, self.clock()
         for n, part in enumerate(parts):
             if "\n" in parts[max(n - 1, 0):n + 1]:  # before and after each line break
                 await self.sleep(.2)
                 if self._share(line, self._look()) > MUCH:
                     return False
                 line = self._look()
-            before = self._look()
+                before, since = line, self.clock()
+            elif self.clock() - since > .5:  # fast typing is over before a new window shows, so look further back
+                before, since = self._look(), self.clock()
             await self.hands.type(part)
             if part != "\n" and self._share(before, self._look()) > MOST:
                 raise TakenOver("Much of the screen changed while typing, so the text could land in the wrong place.")

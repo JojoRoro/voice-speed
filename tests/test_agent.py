@@ -371,6 +371,18 @@ class ActingTests(unittest.TestCase):
         self.assertEqual(len(world.events), 2 * 24)
         self.assertIn("while typing", world.logged("paused")[0])
 
+    def test_a_dialog_that_fades_in_during_fast_typing(self):
+        """Every few letters the screen changes too little to notice, but it adds up."""
+        world = World({"action": "type", "text": "a" * 200, "risk": "none"}, DONE)
+        world.hands.delay = .001
+
+        def fade(_kind):
+            world.latest = Picture(world.latest.number, min(200, len(world.events) // 4))
+        world.on_event = fade
+        world.run()
+        self.assertLess(len(world.events), 2 * 200)
+        self.assertIn("while typing", world.logged("paused")[0])
+
     def test_the_user_takes_the_mouse(self):
         world = World(click(), DONE)
 

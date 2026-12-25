@@ -13,7 +13,7 @@ import reasoning
 
 ROLES = ("actor", "planner", "judge", "speech")
 MODES = ("supervised", "step", "look")
-LIMITS = {"pointer_speed": (200, 2500), "typing_delay": (15, 300), "max_steps": (1, 500),
+LIMITS = {"pointer_speed": (200, 5000), "typing_delay": (1, 300), "max_steps": (1, 500),
           "max_minutes": (1, 240), "max_usd": (0.01, 100.0)}
 
 

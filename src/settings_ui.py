@@ -1508,7 +1508,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             "typing_delay",
             "Typing speed",
             "Milliseconds between characters (lower is faster).",
-            step=5,
+            step=1,
             page_step=25,
             digits=0,
         )

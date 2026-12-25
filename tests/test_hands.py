@@ -49,6 +49,23 @@ class HandsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_(self.hands.travel(outside))
 
+    def test_the_fastest_pace(self):
+        pauses = []
+
+        async def sleep(seconds):
+            pauses.append(seconds)
+        fast = Hands(self.send, (6000, 500), 5000, 1, sleep=sleep)
+        fast.position = 0, 0
+        self.run_(fast.travel((5000, 0)))
+        self.assertAlmostEqual(sum(pauses), 1, delta=.02)
+        self.assertEqual(self.sent[-1], ("PointerMotionAbsolute", 5000, 0))
+        pauses.clear()
+        self.run_(fast.type("abc"))
+        self.assertAlmostEqual(sum(pauses), .006)
+        pauses.clear()
+        self.run_(fast.press(["enter"]))
+        self.assertEqual(pauses, [hands.HOLD])  # single keys keep their normal length
+
     def test_points_stay_inside(self):
         self.assertEqual([self.hands.point(*p) for p in ((0, 0), (500, 500), (1000, 1000))],
                          [(0, 0), (500, 250), (999, 499)])
