@@ -124,6 +124,18 @@ class StoreTests(unittest.TestCase):
         store.save()  # again, because saving must not use anything up
         self.assertEqual(Store(self.path, self.vault).settings, settings)
 
+    def test_the_old_slow_defaults_are_replaced_once(self):
+        self.store.save()
+        for old, new in (((900, 40), (4000, 10)), ((900, 25), (4000, 25)), ((600, 40), (600, 10))):
+            with open(self.path, "w", encoding="utf-8") as file:
+                json.dump({"pointer_speed": old[0], "typing_delay": old[1]}, file)
+            settings = Store(self.path, self.vault).settings
+            self.assertEqual((settings.pointer_speed, settings.typing_delay), new)
+        self.store.settings.pointer_speed, self.store.settings.typing_delay = 900, 40  # chosen now
+        self.store.save()
+        settings = Store(self.path, self.vault).settings
+        self.assertEqual((settings.pointer_speed, settings.typing_delay), (900, 40))
+
     def test_instructions(self):
         settings = self.store.settings
         settings.rules = [Rules("House", "Use Firefox"), Rules("Room", "Be quick", where="workspace"), Rules("Off", "Never", False),

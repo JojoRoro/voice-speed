@@ -993,6 +993,10 @@ class Window(Adw.ApplicationWindow):
             await asyncio.sleep(.1)
         await self.quiet()
 
+    def unseen(self):
+        """Whether this app's windows are left out of the shared picture, see tools/start.sh."""
+        return self.floating or self.scope == "workspace"
+
     def has_focus(self):
         if self.scope == "workspace":
             return False

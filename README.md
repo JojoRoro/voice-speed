@@ -50,6 +50,8 @@ sh update.sh preview    # the newest features
 
 A judge model that checks progress and unclear actions, a planner for when the main model is stuck, backups for each and a speech model for the microphone button are optional.
 
+For speed, turn reasoning off or to its lowest level. On OpenRouter, add `:nitro` to the name of the main model. With `thinkingmachines/inkling-2-small:nitro` and `qwen/qwen4-35b-a3b:nitro` the app then asks for the hosts that began to answer first in its tests. The session log shows how long each step took and which host answered. The judge looks at the progress every five steps while the agent goes on, so its warning can come an action later. Unclear actions still wait for it.
+
 ## The workspace
 
 The workspace is a second KDE desktop in a window. The agent sees and controls only this desktop, and you go on working in your own windows with your own mouse and keyboard. You can cover or minimise it while the agent works, or click into it to help.

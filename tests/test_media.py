@@ -60,8 +60,43 @@ class PictureTests(unittest.TestCase):
         large = picture(width=3000, height=1500)
         self.assertEqual(size(large.jpeg()), (1600, 800))
         self.assertEqual(size(picture(width=640, height=480).jpeg()), (640, 480))
-        jpeg, edges = large.closer(1000, 0)
-        self.assertEqual((size(jpeg), edges), ((1500, 750), [750, 0, 1000, 250]))
+        jpeg, edges, shares = large.closer(1000, 0)
+        self.assertEqual((size(jpeg), edges, shares), ((1600, 1000), [750, 0, 1000, 250], (1, .8)))
+
+    def pixels(self, jpeg, form="GRAY8"):
+        with tempfile.NamedTemporaryFile(suffix=".jpg") as file:
+            file.write(jpeg)
+            file.flush()
+            pipeline = Gst.parse_launch(f"filesrc location={file.name} ! jpegdec ! videoconvert ! video/x-raw,format={form} ! "
+                                        "appsink name=sink")
+            pipeline.set_state(Gst.State.PLAYING)
+            buffer = pipeline.get_by_name("sink").try_pull_sample(5 * Gst.SECOND).get_buffer()
+            pipeline.set_state(Gst.State.NULL)
+        return buffer.extract_dup(0, buffer.get_size())
+
+    def test_a_ring_shows_where_a_click_landed(self):
+        for form in ("BGRx", "RGBx"):
+            large = picture("white", 1600, 1000, form)
+            for ring in (False, True):
+                data = self.pixels(large.closer(500, 500, ring)[0], "RGBx")
+
+                def colour(x, y):
+                    return tuple(value > 128 for value in data[(y * 1600 + x) * 4:(y * 1600 + x) * 4 + 3])
+                self.assertEqual(colour(800, 500), (True, True, True))
+                self.assertEqual(colour(800 + 32, 500), (True, not ring, not ring))
+
+    def test_models_always_get_the_same_shape(self):
+        """The picture is at the top left, and the rest is black."""
+        for width, height, shares in ((1600, 900, (1, .9)), (2880, 1920, (.9375, 1)), (1280, 800, (1, 1)), (1003, 600, (1, .957)),
+                                      (640, 480, (.833, 1)), (500, 2000, (.156, 1))):
+            jpeg, filled = picture("white", width, height).framed()
+            data = self.pixels(jpeg)
+            self.assertEqual(len(data), 1600 * 1000)
+            for x, y in ((0, 0), (1590, 0), (0, 990), (1590, 990), (int(1600 * filled[0]) - 12, int(1000 * filled[1]) - 12)):
+                white = x < 1600 * filled[0] and y < 1000 * filled[1]
+                self.assertEqual(data[y * 1600 + x] > 128, white, (width, height, x, y))
+            for share, wanted in zip(filled, shares):
+                self.assertAlmostEqual(share, wanted, delta=.001)
 
     def test_other_formats_are_refused(self):
         with self.assertRaises(ValueError):

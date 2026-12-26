@@ -25,6 +25,10 @@ VERDICTS = ("progress", "stuck", "done", "not done", "risky")
 # because our own window shows its state in that time. MUCH counts before Enter and MOST while typing,
 # where suggestions often open.
 FEW, SOME, MUCH, MOST = .04, .1, .25, .4
+# After an action, in seconds: how long to wait for any change, for more than a small one, for calm, and at most.
+NOTHING, LITTLE, CALM, LONGEST = .5, .3, .1, 1.2
+REST = .4  # seconds after an action that did not happen
+DWELL = .08  # seconds between the last look and the input, in which a new window or the user's hand would show
 
 
 def _start(reply):
@@ -91,10 +95,15 @@ class Agent:
         self.pressed = self.released = None  # when the input of the last action began and ended
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
         self.closer = None  # the point the model looks at more closely, until its next action
+        self.missed = False  # that point is where a click had no effect
         self.view = None  # edges of the closer view that the model has right now
+        self.shares = (1, 1), (1, 1)  # how much of the full picture and the closer view is not a black bar
         self.field = self.typed = ""  # where the agent wrote last and what, until it does something else
         self.warning = None  # from the judge, makes the next action need approval
         self.pausing = False
+        self.fresh = False  # the last step was an action, and the screen was watched after it
+        self.lively = set()  # cells that did not come to rest after it
+        self.checking = None  # a check of the judge that runs while the agent goes on
         self.told = False  # the user added something that the model has not seen yet
         self.news = asyncio.Event()  # set together with one of these two
 
@@ -137,6 +146,12 @@ class Agent:
         """Returns the closing text. Raises Problem or models.ModelError."""
         if self.hands:
             self.hands.obstacle = None  # whatever happened before this task
+        try:
+            return await self._steps()
+        finally:
+            self._drop_check()
+
+    async def _steps(self):
         while True:
             await self._calm(self.ui.quiet())  # words on their way belong into the next request
             if self.pausing:
@@ -153,6 +168,7 @@ class Agent:
         """One reply of the model and what follows from it. Returns the closing text at the end of the task."""
         if not await self._within_limits(self.steps):
             return "Stopped at the limit."
+        await self._routine_result()
         self.steps += 1
         before, self.begun = self.begun, self.clock()
         self.ui.log("timing", f"Step {self.steps} begins." +
@@ -163,7 +179,7 @@ class Agent:
         if self._overtaken("Your last reply"):
             return None
         try:
-            action = aimed(parse(reply), self.view)
+            action = aimed(parse(reply), self.view, *self.shares)
         except Rejected as error:
             action = None if self.can_act else plain_answer(reply)
             if not action:
@@ -171,13 +187,14 @@ class Agent:
                 self.notes.append(f"Your reply was rejected and nothing happened: {error} {prompts.REMINDER}")
                 await self._trouble(self.loops.reject())
                 return None
+        self.fresh = False
         if action.kind in INPUT:
-            self.closer = None
+            self.closer, self.missed = None, False
             if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
                 return "Stopped at the limit."
             await self._act(action)
             if self.steps % 5 == 0:
-                await self._routine_check()
+                self._routine_check()
         elif action.kind == "done":
             if await self._really_done(action):
                 return action.text
@@ -187,7 +204,10 @@ class Agent:
 
     # Asking models
 
-    async def _ask(self, role, build):
+    async def _ask(self, role, build, aside=False):
+        """`aside`: while the agent does something else."""
+        if aside:
+            return self._paid(await self.client.ask(role, build))
         self.ui.state("thinking" if role == "actor" else "checking")
         sent = None
 
@@ -210,6 +230,9 @@ class Agent:
             raise
         if role == "actor":
             self.replied = self._look()
+        return self._paid(reply)
+
+    def _paid(self, reply):
         if reply.cost is None:
             self.cost_known = False
         else:
@@ -234,15 +257,22 @@ class Agent:
         return self.eyes.latest
 
     async def _changing(self):
-        """Cells that change twice in a row without us. A window that opens only changes them once."""
-        first = self._look()
-        await self.sleep(.15)  # our own window redraws now, see main.Window.log
-        second = third = self._look()
-        self.ours = cells(first.thumb(), second.thumb())
-        if self.ours:
-            await self.sleep(.15)
-            third = self._look()
-        again = self.ours & cells(second.thumb(), third.thumb())
+        """Cells that change twice in a row without us. A window that opens only changes them once.
+
+        Only what happened before the picture counts. A window that opens while the model thinks must be noticed, even if
+        it fades in or loads for a while.
+        """
+        if self.fresh and self.ui.unseen():  # right after an action, that was watched already
+            again, third, self.ours = set(self.lively), self._look(), set()
+        else:
+            first = self._look()
+            await self.sleep(.15)  # our own window redraws now, see main.Window.log
+            second = third = self._look()
+            self.ours = cells(first.thumb(), second.thumb())
+            if self.ours:
+                await self.sleep(.15)
+                third = self._look()
+            again = self.ours & cells(second.thumb(), third.thumb())
         if self.mark:  # slower movement: it changed while the last action waited, and it did before or does since
             again |= self.drift & (self.restless | cells(self.mark.thumb(), third.thumb()))
         return again
@@ -258,13 +288,18 @@ class Agent:
         self.restless = await self._changing()
         self.earlier, self.seen = self.seen, await self._picture()
         self.told, self.view = False, None
+        jpeg, full = self.seen.framed()
+        self.shares = full, (1, 1)
         content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
-                   _image(self.seen.jpeg())]
+                   _image(jpeg)]
         if self.closer:
-            jpeg, self.view = self.seen.closer(*self.closer)
-            content += [_text("Closer view of the area from x {0:.0f} to {2:.0f} and y {1:.0f} to {3:.0f}. "
+            jpeg, self.view, closer = self.seen.closer(*self.closer, ring=self.missed)
+            self.shares = full, closer
+            content += [_text(("The red ring in the next picture is where your last click landed. If the target is somewhere "
+                               "else in it, aim there. " if self.missed else "") + "Closer view of the area from x {0:.0f} to {2:.0f} and y {1:.0f} to {3:.0f}. "
                               "To aim at something in it, give x and y from 0 to 1000 across this closer view and "
-                              'add "view":"closer".'.format(*self.view)), _image(jpeg)]
+                              'add "view":"closer".'.format(*self._shown(*self.view[:2]), *self._shown(*self.view[2:]))),
+                        _image(jpeg)]
         content.append(_text(prompts.REMINDER))
         system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY) + self.extra()
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
@@ -272,7 +307,12 @@ class Agent:
     def _where(self):
         if self.eyes.pointer is None:
             return ""
-        return "The mouse pointer is at x {:.0f}, y {:.0f}. It is not visible in the picture.\n".format(*self.eyes.pointer)
+        return "The mouse pointer is at x {:.0f}, y {:.0f}. It is not visible in the picture.\n".format(
+            *self._shown(*self.eyes.pointer))
+
+    def _shown(self, x, y):
+        """Where a place on the screen is in the picture that the model gets."""
+        return x * self.shares[0][0], y * self.shares[0][1]
 
     async def _side_messages(self, system, extra=""):
         content = [_text(f"Task from the user: {self.goal}\n{self.extra()}\n\nRecent actions:\n{self._story()}\n{extra}")]
@@ -284,7 +324,7 @@ class Agent:
     def _has(self, role):
         return bool(self.settings.roles[role])
 
-    async def _judge(self, extra=""):
+    async def _judge(self, extra="", aside=False):
         """Returns (verdict, reason), or None when there is no usable judge.
 
         Looking needs none: nothing can go wrong, and the user reads the answer anyway.
@@ -292,7 +332,7 @@ class Agent:
         if not self.can_act or not self._has("judge") or self._reached(self.steps - 1):
             return None
         try:
-            raw = one_object(await self._ask("judge", lambda: self._side_messages(prompts.JUDGE, extra)))
+            raw = one_object(await self._ask("judge", lambda: self._side_messages(prompts.JUDGE, extra), aside))
             verdict, reason = raw.get("verdict"), raw.get("reason", "")
             if set(raw) - {"verdict", "reason"} or verdict not in VERDICTS or not isinstance(reason, str):
                 raise Rejected("Unexpected judge reply.")
@@ -321,7 +361,7 @@ class Agent:
             if spot and self.closer and dist(spot, self.closer) < 60:
                 text += ". You already had this closer view, so use what it shows"
             self.notes.append(text)
-            self.closer = spot
+            self.closer, self.missed = spot, False
             await self._unless_news(self.sleep(action.seconds if action.kind == "wait" else .3))
 
     async def _really_done(self, action):
@@ -491,17 +531,20 @@ class Agent:
             before, obstacle = await self._input(a)
         if obstacle:
             self.field = self.typed = ""
-            await self.sleep(1)  # let the screen settle, or show that it keeps moving
+            await self.sleep(REST)  # let the screen settle, or show that it keeps moving
             return obstacle, False
         self._remember(a)
         if a.kind == "move":
             return "The pointer is there.", True
         after = await self._settled()
+        self.fresh = True
         effect = cells(before.thumb(), after.thumb()) - self.loops.moving
         if a.x is not None and not effect:
             scale = self.seen.width / self.hands.width
             near = (a.x, a.y, int(160 * scale), int(100 * scale))
             effect = changed(before.patch(*near), after.patch(*near)) > .002
+        if not effect and a.kind in ("click", "double_click", "right_click", "type") and a.x is not None:
+            self.closer, self.missed = (a.x, a.y), True  # so that the model sees how far off it was
         return ("Done. The screen changed.", True) if effect else ("Done, but nothing visible changed.", False)
 
     async def _input(self, a):
@@ -532,7 +575,7 @@ class Agent:
             if differs(much, 300, 200) or differs(replaced, 100, 40) or differs(replaced, 48, 20):
                 return changed_note
         else:
-            await self.sleep(.35)
+            await self.sleep(DWELL)
             before = self._look()
         # Whatever changed while nothing was pressed is not an effect of this action.
         self.loops.moving = cells(now.thumb(), before.thumb()) | self.restless | self.ours
@@ -558,7 +601,11 @@ class Agent:
         elif a.kind == "type":
             if points:
                 await hands.click()
-                await self.sleep(.3)
+                await self.sleep(.15)
+                if a.replace and not await self._select(a, scale):
+                    self.closer, self.missed = (a.x, a.y), True
+                    return None, ("Not typed: nothing was selected there, so the field is probably somewhere else. If it is "
+                                  "empty, leave out replace.")
                 if self.ui.has_focus():
                     return None, "Not done: the click reached the Voice Speed window. Do not use that window."
             if not await self._type(a.text + ("\n" if a.enter else "")):
@@ -568,6 +615,20 @@ class Agent:
             await hands.press(a.keys)
         self.released = self.clock()
         return before, None
+
+    async def _select(self, a, scale):
+        """Two more clicks select the line. False when nothing in this row shows a reaction, not even to the first one.
+
+        Otherwise the text would go to the field that had the keyboard before.
+        """
+        def row(picture):
+            return picture.patch(a.x, a.y, int(1600 * scale), int(60 * scale))
+
+        once = self._look()
+        await self.hands.click(count=2)
+        await self.sleep(.15)
+        twice = self._look()  # a blinking text cursor is smaller than one selected letter
+        return any(changed(row(one), row(two)) > .0008 for one, two in ((once, twice), (self.seen, once)))
 
     async def _type(self, text):
         """False when it ended early at a line break. That is the same as Enter, which can do anything."""
@@ -600,14 +661,14 @@ class Agent:
         """
         target = self.hands.point(x, y)
         await self.hands.travel(target)
-        for _ in range(20):
+        for _ in range(100):
             if self._at(target):
                 break
-            await self.sleep(.05)
+            await self.sleep(.01)
         else:
             raise TakenOver("The pointer did not arrive at the target. You may have moved the mouse.")
         arrived = self._look()
-        await self.sleep(.35)
+        await self.sleep(DWELL)
         if not self._at(target):
             raise TakenOver("You moved the mouse.")
         return arrived, self._look()
@@ -616,21 +677,50 @@ class Agent:
         return self.eyes.pointer is not None and dist(self.hands.point(*self.eyes.pointer), target) <= NEAR
 
     async def _settled(self):
-        """Wait until the screen is calm again, for about two seconds at most."""
-        await self.sleep(.3)
-        last = self._look()
-        for _ in range(6):
-            await self.sleep(.2)
-            now = self._look()
-            if now is last or not cells(last.thumb(), now.thumb()) - self.loops.moving:
-                return now
-            last = now
-        return last
+        """Wait until the action had its effect and the screen is calm again. Returns the newest picture."""
+        start = since = self.clock()
+        last, touched, views = self.mark, set(), []
+        self.lively = set()
+        while True:
+            await self.sleep(.03)
+            now, picture = self.clock(), self._look()
+            if picture is not last:
+                fresh = cells(last.thumb(), picture.thumb()) - self.loops.moving
+                last = picture
+                if fresh:
+                    touched |= fresh
+                    since = now
+            if not views or now - views[-1][0] >= .15:
+                views = [*views[-2:], (now, picture.thumb())]
+            # Without any change, the program may just be slow. A small one can be only the pressed button.
+            least = NOTHING if not touched else LITTLE if len(touched) <= 6 else 0
+            if now - start >= least and now - since >= CALM:
+                return picture
+            if now - start >= LONGEST:
+                break
+        if len(views) > 2:  # it did not come to rest, so see which parts keep changing
+            one, two, three = (thumb for _, thumb in views)
+            self.lively = cells(one, two) & cells(two, three)
+        return picture
 
     # Staying on track
 
-    async def _routine_check(self):
-        verdict = await self._judge()
+    def _routine_check(self):
+        """The agent goes on meanwhile. Whatever could do harm is still checked before it happens, see _allowed."""
+        if self.checking is None:
+            self.checking = asyncio.ensure_future(self._judge(aside=True))
+
+    def _drop_check(self):
+        if self.checking and not self.checking.done():
+            self.checking.cancel()
+            self.cost_known = False
+        self.checking = None
+
+    async def _routine_result(self):
+        if self.checking is None or not self.checking.done():
+            return
+        check, self.checking = self.checking, None
+        verdict = check.result()
         if verdict and verdict[0] == "stuck":
             await self._trouble(f"the judge sees no progress. {verdict[1]}", judged=True)
         elif verdict and verdict[0] == "done":

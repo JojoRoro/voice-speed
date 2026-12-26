@@ -22,7 +22,7 @@ class ModelError(Exception):
 
 
 class Picture:
-    width, height, black = 1000, 1000, False
+    width, height, black, shares = 1000, 1000, False, (1, 1)
 
     def __init__(self, number, window=0, button=b"\0\0\0\0" * 100, letters=b"\0\0\0\0" * 100, part=.5):
         self.number, self.window, self.button, self.letters, self.part = number, window, button, letters, part
@@ -45,8 +45,11 @@ class Picture:
     def marked(self, x, y):
         return "marked", x, y
 
-    def closer(self, x, y):
-        return b"closer", [0, 0, 250, 250]
+    def closer(self, x, y, ring=False):
+        return b"closer", [0, 0, 250, 250], (1, .5)
+
+    def framed(self):
+        return self.jpeg(), self.shares
 
 
 class World:
@@ -59,7 +62,7 @@ class World:
         self.spots, self.waits, self.on_free, self.on_quiet, self.talk = [], 0, None, None, False
         self.now, self.dead, self.on_event, self.on_sleep = 0.0, False, None, None
         self.answers, self.decisions, self.focus, self.odd, self.go_on = [], [], False, None, False
-        self.latest, self.pointer = Picture(0), (500, 500)
+        self.latest, self.pointer, self.hidden = Picture(0), (500, 500), True
         self.settings = types.SimpleNamespace(
             mode=mode, max_steps=limits.get("steps", 40), max_minutes=limits.get("minutes", 10),
             max_usd=limits.get("usd", 1), roles={"judge": bool(judge), "planner": bool(planner)})
@@ -134,6 +137,9 @@ class World:
 
     def has_focus(self):
         return self.focus
+
+    def unseen(self):
+        return self.hidden
 
     def untypeable(self, text):
         return self.odd
@@ -249,7 +255,7 @@ class ActingTests(unittest.TestCase):
         world = World(self.KEY, DONE)
 
         def open_window(seconds):
-            if seconds == .35:
+            if seconds == module.DWELL:
                 world.latest = Picture(0, window=255)
         world.on_sleep = open_window
         world.run()
@@ -297,7 +303,7 @@ class ActingTests(unittest.TestCase):
 
         def play(seconds):
             shade = 255 - world.latest.window
-            world.latest = Picture(0, window=shade, part=1 if seconds == .35 else .7)
+            world.latest = Picture(0, window=shade, part=1 if seconds == module.DWELL else .7)
         world.on_sleep = play
         world.run()
         self.assertEqual(world.events, [])
@@ -329,7 +335,7 @@ class ActingTests(unittest.TestCase):
 
     def test_the_mouse_moves_before_a_key(self):
         world = World(self.KEY, DONE)
-        world.on_sleep = lambda seconds: seconds == .35 and world.hands.seen((700, 700))
+        world.on_sleep = lambda seconds: seconds == module.DWELL and world.hands.seen((700, 700))
         world.run()
         self.assertEqual((world.events, world.logged("paused")), ([], ["You moved the mouse."]))
 
@@ -337,9 +343,9 @@ class ActingTests(unittest.TestCase):
         world = World(self.KEY, self.KEY, DONE)
 
         def look_elsewhere(seconds):
-            if seconds == .35 and not world.logged("result"):
+            if seconds == module.DWELL and not world.logged("result"):
                 world.latest = Picture(0, window=255)
-            if seconds == 1:
+            if seconds == module.REST:
                 world.hands.seen((700, 700))  # the user reaches for the mouse while nothing happens
         world.on_sleep = look_elsewhere
         world.run()
@@ -543,7 +549,7 @@ class RecoveryTests(unittest.TestCase):
 
 
     def test_click_in_the_closer_view(self):
-        inside = click(500, 1000, view="closer")
+        inside = click(500, 500, view="closer")  # the lower half of the fake closer view is a black bar
         world = World({"action": "zoom", "x": 100, "y": 100}, inside, inside, DONE)
         world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (125, 250))
         world.run()
@@ -652,7 +658,7 @@ class CorrectionTests(unittest.TestCase):
         world = World(click(), click(), DONE)
 
         def talk(seconds):
-            if seconds == .35 and world.waits == 1:
+            if seconds == module.DWELL and world.waits == 1:
                 world.talk = True
                 world.hands.interrupt("You started to talk.")
         world.on_sleep = talk
@@ -665,7 +671,7 @@ class CorrectionTests(unittest.TestCase):
             world = World(click(), DONE, DONE)
 
             def talk(seconds, world=world, words=words):
-                if seconds == .35 and world.waits == 1:
+                if seconds == module.DWELL and world.waits == 1:
                     world.talk = True
                     world.hands.interrupt("You started to talk.")
                     if words:
@@ -688,16 +694,16 @@ class TimeTests(unittest.TestCase):
         world.run()
         first, starts, took, second = world.logged("timing")
         self.assertEqual((first, starts), ("Step 1 begins.", "The action starts at x 300, y 400 of 1000."))
-        pattern = r"It took ([\d.]+) s: ([\d.]+) s before the input, 0\.12 s input, ([\d.]+) s watching the screen\."
+        pattern = r"It took ([\d.]+) s: ([\d.]+) s before the input, 0\.03 s input, ([\d.]+) s watching the screen\."
         total, before, after = (float(n) for n in re.fullmatch(pattern, took).groups())
-        self.assertAlmostEqual(total, before + .12 + after, delta=.02)
+        self.assertAlmostEqual(total, before + .03 + after, delta=.02)
         whole = float(re.fullmatch(r"Step 2 begins\. The one before took ([\d.]+) s\.", second)[1])
         self.assertTrue(total + 2.5 <= whole < total + 3.5)
         kinds = [kind for kind, text in world.lines]
         self.assertEqual(kinds[:5], ["timing", "action", "timing", "result", "timing"])
 
         summary = world.agent.watch.summary()
-        self.assertRegex(summary, r": 5\.00 s waiting for models, [\d.]+ s acting, 0\.30 s taking pictures\b")
+        self.assertRegex(summary, r": 5\.00 s waiting for models, [\d.]+ s acting, 0\.15 s taking pictures\b")
         whole, *parts = (float(n) for n in re.findall(r"([\d.]+) s\b", summary))
         self.assertAlmostEqual(whole, sum(parts), delta=.03)
         self.assertAlmostEqual(whole, world.now, delta=.01)
@@ -727,10 +733,159 @@ class TimeTests(unittest.TestCase):
 
     def test_an_interrupted_action_is_timed(self):
         world = World(click(), DONE)
-        world.on_sleep = lambda seconds: seconds == .35 and world.waits == 1 and world.hands.interrupt("You moved the mouse.")
+        world.on_sleep = lambda seconds: seconds == module.DWELL and world.waits == 1 and world.hands.interrupt("You moved the mouse.")
         world.run()
         self.assertRegex(" ".join(world.logged("timing")), r"The action was interrupted\. You moved the mouse\. "
                          r"It took [\d.]+ s: [\d.]+ s before the input, 0\.00 s input\. ")
+
+
+class SpeedTests(unittest.TestCase):
+    """Faster steps must not hide another window."""
+    KEY = ActingTests.KEY
+
+    def second_step(self, hidden, while_thinking):
+        world = World(click(), self.KEY, DONE)
+        world.hidden, world.dead = hidden, True
+        ask = world.ask
+
+        async def slow(role, build=None):
+            reply = await ask(role, build)
+            for _ in range(10):
+                await world.sleep(.1)
+                if len(world.stories) == 2:
+                    while_thinking(world)
+            return reply
+        world.agent.client = types.SimpleNamespace(ask=slow)
+        world.run()
+        return world
+
+    def test_a_window_that_fades_in_while_the_model_thinks(self):
+        for hidden in (True, False):
+            def fade(world):
+                world.latest = Picture(0, window=min(world.latest.window + 40, 240))
+            world = self.second_step(hidden, fade)
+            self.assertEqual(world.events, PRESSES)
+            self.assertIn("Check which window", world.logged("result")[1])
+            world = self.second_step(hidden, lambda world: None)
+            self.assertEqual(len(world.events), 4)
+
+    def test_no_wait_between_an_action_and_the_next_picture(self):
+        for hidden, seconds in ((True, "0.15"), (False, "0.30")):  # only the first step has to watch the screen first
+            world = World(click(), DONE)
+            world.hidden = hidden
+            world.run()
+            self.assertIn(f"{seconds} s taking pictures", world.agent.watch.summary())
+
+    def after_click(self, change):
+        world = World(click(), DONE)
+        world.dead, times = True, []
+
+        def play(_seconds):
+            if len(world.events) == 2:
+                times.append(world.now)
+                change(world, world.now - times[0])
+        world.on_sleep = play
+        world.run()
+        return float(re.search(r"([\d.]+) s watching", " ".join(world.logged("timing")))[1])
+
+    def test_the_wait_ends_when_the_screen_is_calm(self):
+        def menu(world, since):
+            if since < .1:
+                world.latest = Picture(0, window=255)
+        def button(world, since):
+            if since < .1:
+                world.latest = Picture(1)
+        def slow_page(world, since):
+            world.latest = Picture(0, window=255 if since > .4 else 0)
+        def video(world, since):
+            world.latest = Picture(0, window=255 - world.latest.window)
+        self.assertLess(self.after_click(menu), .25)
+        for change, seconds in ((button, .3), (lambda *_: None, .5), (slow_page, .55), (video, 1.2)):
+            self.assertAlmostEqual(self.after_click(change), seconds, delta=.06, msg=change.__name__)
+
+    def test_a_video_that_the_last_click_started_does_not_block_a_key(self):
+        world = World(click(), self.KEY, DONE)
+
+        def play(_seconds):
+            if len(world.events) >= 2:
+                world.latest = Picture(0, window=255 - world.latest.window)
+        world.on_sleep = play
+        world.run()
+        self.assertEqual(len(world.events), 4)
+
+    def test_the_agent_goes_on_while_the_judge_checks(self):
+        world = World(*[click(n * 100, n * 100) for n in range(1, 8)], DONE, judge=["unused"])
+        ask, going = world.ask, []
+
+        async def judge(role, build=None):
+            if role == "judge" and not going:
+                going.append(len(world.events))
+                await build()
+                while len(world.events) < 12:  # after the sixth click
+                    await asyncio.sleep(0)
+                return types.SimpleNamespace(text='{"verdict":"risky","reason":"It could send mail"}', cost=.02)
+            return await ask(role, build)
+        world.ask = judge
+        world.run()
+        self.assertEqual(going, [10])
+        self.assertEqual([(reasons, events) for _, reasons, events in world.approvals],
+                         [(["the judge warns: It could send mail"], 12)])
+
+    def test_a_check_ends_with_the_task(self):
+        world = World(*[click(n * 100, n * 100) for n in range(1, 6)], DONE, judge=["unused"])
+        ask, checks = world.ask, []
+
+        async def endless(role, build=None):
+            if role == "judge":
+                await asyncio.Event().wait()
+            if world.agent.checking:
+                checks.append(world.agent.checking)
+                raise Problem("The end")
+            return await ask(role, build)
+        world.ask = endless
+        with self.assertRaises(Problem):
+            world.run()
+        self.assertTrue(checks[0].cancelling())
+        self.assertEqual((world.agent.checking, world.agent.cost_known), (None, False))
+
+    def test_a_black_bar_beside_the_screen(self):
+        world = World(click(450, 400), {"action": "zoom", "x": 900, "y": 500}, click(950, 500), DONE)
+        with patch.object(Picture, "shares", (.9, 1)):
+            world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (500, 400))
+            world.run()
+        self.assertEqual(world.events, PRESSES)
+        self.assertIn("The mouse pointer is at x 450, y 500", world.stories[0][1])
+        self.assertIn("black bar", world.logged("problem")[0])
+        self.assertAlmostEqual(world.agent.shares[0][0], .9)
+
+    def test_replace_selects_the_line_first(self):
+        field = {"action": "type", "text": "8", "x": 1, "y": 1, "target": "From", "risk": "none"}
+        for more, presses in (({}, 1), ({"replace": False}, 1), ({"replace": True}, 3)):
+            world = World({**field, **more}, DONE)
+            with patch.object(Picture, "patch", lambda self, *_: bytes([0, self.number * 9, 0, 0]) * 100):
+                world.run()
+            self.assertEqual(world.events[:-2], PRESSES * presses, more)
+
+    def test_replace_never_types_into_another_field(self):
+        """When the click missed, the keyboard still belongs to the field from before."""
+        world = World({"action": "type", "text": "8", "x": 1, "y": 1, "target": "From", "risk": "none", "replace": True}, DONE)
+        world.dead = True
+        world.run()
+        self.assertEqual(world.events, PRESSES * 3)
+        self.assertIn("Not typed: nothing was selected", world.logged("result")[0])
+        self.assertEqual(world.stories[1][3], 2)
+
+    def test_a_click_without_effect_shows_where_it_landed(self):
+        rings = []
+
+        def closer(_self, *place, ring=False):
+            rings.append((place, ring))
+            return b"closer", [0, 0, 250, 250], (1, 1)
+        world = World(click(), click(320, 400), {"action": "zoom", "x": 9, "y": 9}, DONE)
+        world.dead = True
+        with patch.object(Picture, "closer", closer):
+            world.run()
+        self.assertEqual(rings[:3], [((300, 400), True), ((320, 400), True), ((9, 9), False)])
 
 
 class LimitTests(unittest.TestCase):

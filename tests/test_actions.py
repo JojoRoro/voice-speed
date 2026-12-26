@@ -99,6 +99,31 @@ class ParsingTests(unittest.TestCase):
         for action in (click(x=500, y=1000), click(x=500, y=1000, view="full")):
             self.assertEqual(aimed(action, edges), click(x=500, y=1000))
         self.assertRaises(Rejected, aimed, click(view="closer"), None)
+        # A black bar takes the rest of a picture.
+        self.assertEqual(aimed(click(x=450, y=500), None, (.9, 1)).args, {"x": 500, "y": 500, "target": "OK"})
+        self.assertEqual(aimed(click(x=903, y=1000), None, (.9, 1)).x, 1000)
+        self.assertRaises(Rejected, aimed, click(x=950, y=1000), None, (.9, 1))
+        self.assertEqual(aimed(click(x=500, y=400, view="closer"), edges, (.9, 1), (1, .8)).args, {"x": 625, "y": 125.2, "target": "OK"})
+        self.assertRaises(Rejected, aimed, click(x=500, y=900, view="closer"), edges, (1, 1), (1, .8))
+
+    def test_places_from_0_to_1(self):
+        """Some replies use the wrong scale. Only a place that cannot mean anything else is accepted."""
+        self.assertEqual((click(x=.21, y=.357).x, click(x=.21, y=.357).y), (210, 357))
+        drag = make(action="drag", x=.1, y=.2, to_x=.3, to_y=.4, target="File")
+        self.assertEqual((drag.x, drag.y, drag.to_x, drag.to_y), (100, 200, 300, 400))
+        self.assertRaises(Rejected, click, x=0, y=0)  # copied from the instructions
+        for x, y in ((1, 1), (.5, 300), (.5, 1), (0, .5)):
+            self.assertEqual((click(x=x, y=y).x, click(x=x, y=y).y), (x, y))
+
+    def test_another_name_for_a_click(self):
+        self.assertEqual(make(action="left_click", x=1, y=2, target="OK", risk="none").kind, "click")
+
+    def test_replace(self):
+        field = dict(action="type", text="8", target="From", risk="none")
+        self.assertEqual(describe(make(**field, x=1, y=1, replace=True)), "Replace the line in “From” at the top left with “8”")
+        self.assertRaises(Rejected, make, **field, replace=True)
+        self.assertRaises(Rejected, make, **field, x=1, y=1, replace="yes")
+        self.assertEqual(make(**field, replace=False).text, "8")
         self.assertRaises(Rejected, click, view="zoomed")
         self.assertRaises(Rejected, make, action="key", keys=["a"], view="closer")
 

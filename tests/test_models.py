@@ -178,6 +178,26 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(Provider("fake", "https://openrouter.ai.example").openrouter)
         self.assertTrue(Provider("real", "https://openrouter.ai/api/v1").openrouter)
 
+    def test_the_router_is_told_how_much_and_where(self):
+        """Without a limit, OpenRouter wants money for the longest possible reply and refuses when little is left."""
+        lines = []
+        self.client.report = lambda role, text: lines.append(text)
+        cases = (("model", "none", 4000, None), ("model:nitro", "minimal", 4000, None), ("model", "high", 16000, None),
+                 ("thinkingmachines/inkling-2-small", "minimal", 4000, None),
+                 ("thinkingmachines/inkling-2-small:nitro", "minimal", 4000, {"order": ["cloudflare", "together"]}))
+        for model, level, room, hosts in cases:
+            self.preferred.model, self.preferred.reasoning = model, level
+            self.one.responses.append(b'data: {"provider":"Cloudflare","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n' + DONE)
+            with self.router():
+                self.ask()
+            body = json.loads(self.one.calls[-1][2])
+            self.assertEqual((body["model"], body["max_tokens"], body.get("provider")), (model, room, hosts))
+            self.assertTrue(lines[-1].endswith(" Host: Cloudflare."), lines[-1])
+        self.one.responses.append(OK)
+        self.ask()
+        self.assertNotIn("max_tokens", json.loads(self.one.calls[-1][2]))
+        self.assertNotIn("Host", lines[-1])
+
     @contextmanager
     def router(self):
         """The first server acts as OpenRouter."""

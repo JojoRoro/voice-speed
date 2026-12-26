@@ -23,6 +23,13 @@ import reasoning
 from store import Choice, Provider, VOICE_ROLES
 
 LIST_HEADERS, FIRST_TOKEN, OVERALL, BETWEEN = 15, 90, 180, 30
+# How much a model may write. Without a limit, OpenRouter sets money aside for the longest reply that the model can give,
+# and refuses the request when there is less left. Reasoning counts too, so more of it needs more room.
+ROOM, MORE_ROOM = 4000, 16000
+# Hosts that begin to answer first, with ":nitro" only. That sorts by speed of writing, which matters less for the short
+# replies here. Measured on 2026-12-26. OpenRouter goes on with other hosts if these cannot answer.
+QUICK = {"thinkingmachines/inkling-2-small": ("cloudflare", "together"),
+         "qwen/qwen4-35b-a3b": ("primeintellect/fast", "modal/fp8")}
 AGAIN = 2  # how often a model may repeat a reply that made no sense
 LINE, TEXT, OVERHEAD, MODELS = 65536, 32768, 1024 * 1024, 8 * 1024 * 1024
 
@@ -230,6 +237,8 @@ async def _read_reply(stream, key, first, trip, plain):
             continue
         trip.payload = payload  # for the log, in case it cannot be read
         event = _json(payload)
+        if type(event.get("provider")) is str and event["provider"].isprintable():
+            trip.host = event["provider"][:40]
         if "error" in event:
             raise _server_error(event, key)
         usage = _object(event.get("usage") or {})
@@ -332,9 +341,10 @@ class Trip:
         self.clock, self.report = clock, report
         self.start, self.marks, self.extra = None, {}, ""
         self.payload = b""  # the part of the reply that is being read
+        self.host = ""  # who ran the model, if the server passes requests on
 
     def sent(self, text):
-        self.start, self.marks, self.extra = self.clock(), {}, ""
+        self.start, self.marks, self.extra, self.host = self.clock(), {}, "", ""
         self.report(text)
 
     def mark(self, name):
@@ -347,7 +357,7 @@ class Trip:
             return
         marks = ", ".join(f"{name} {seconds:.2f} s" for name, seconds in self.marks.items())
         self.report(f"{how} after {self.clock() - self.start:.2f} s{f' ({marks})' if marks else ''}."
-                    f"{f' {why}' if why else self.extra}")
+                    f"{f' {why}' if why else self.extra}{f' Host: {self.host}.' if self.host else ''}")
         self.start = None
 
 
@@ -484,6 +494,10 @@ class Client:
         body = dict(model=choice.model, messages=messages, stream=True, **reasoning.request(level, provider.openrouter))
         if provider.openrouter:
             body["usage"] = {"include": True}
+            body["max_tokens"] = ROOM if level in ("none", "minimal", "low") else MORE_ROOM
+            model, _, variant = choice.model.partition(":")
+            if variant == "nitro" and model in QUICK:
+                body["provider"] = {"order": list(QUICK[model])}
         async with self._request(provider, "/chat/completions", body, still=still, trip=trip) as response:
             if accepted:
                 accepted()

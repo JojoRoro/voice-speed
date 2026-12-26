@@ -19,6 +19,9 @@ from vision import THUMB
 FORMATS = {"BGRx": Gdk.MemoryFormat.B8G8R8X8, "BGRA": Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
            "RGBx": Gdk.MemoryFormat.R8G8B8X8, "RGBA": Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED}
 LARGEST = 256 * 1024**2
+# What a model sees is always this large. Inkling aims well in this size and shape, and often misses in others: it hit 38
+# of 44 targets on a 1280x800 screen that was enlarged to it, and 12 without that. Whatever is missing becomes black.
+FRAME = 1600, 1000
 
 
 class Picture:
@@ -44,6 +47,10 @@ class Picture:
         return not any(any(self.data[c + y * self.stride:y * self.stride + self.width * 4:4])
                        for y in range(self.height) for c in range(3))
 
+    @property
+    def _red(self):
+        return b"\x20\x20\xff\xff" if self.format.startswith("B") else b"\xff\x20\x20\xff"
+
     def texture(self):
         return Gdk.MemoryTexture.new(self.width, self.height, FORMATS[self.format],
                                      GLib.Bytes.new(self.data), self.stride)
@@ -63,7 +70,7 @@ class Picture:
         left = min(max(int(x / 1000 * self.width - width / 2), 0), self.width - width)
         top = min(max(int(y / 1000 * self.height - height / 2), 0), self.height - height)
         pixels = bytearray(self.patch(x, y, width, height))
-        red = b"\x20\x20\xff\xff" if self.format.startswith("B") else b"\xff\x20\x20\xff"
+        red = self._red
         for row in range(height):
             for column in range(width):
                 away = max(abs(column + left - across), abs(row + top - down))
@@ -72,14 +79,15 @@ class Picture:
                     pixels[at:at + 4] = red
         return Gdk.MemoryTexture.new(width, height, FORMATS[self.format], GLib.Bytes.new(bytes(pixels)), width * 4)
 
-    def _convert(self, caps, data=None, width=None, height=None):
+    def _convert(self, caps, data=None, width=None, height=None, form=None):
         width, height = width or self.width, height or self.height
+        form = form or self.format
         buffer = Gst.Buffer.new_wrapped(data or self.data)
         if data is None:
             GstVideo.buffer_add_video_meta_full(
                 buffer, GstVideo.VideoFrameFlags.NONE, GstVideo.VideoFormat.from_string(self.format),
                 width, height, 1, [0, 0, 0, 0], [self.stride, 0, 0, 0])
-        source = Gst.Caps.from_string(f"video/x-raw,format={self.format.replace('A', 'x')},width={width},"
+        source = Gst.Caps.from_string(f"video/x-raw,format={form.replace('A', 'x')},width={width},"
                                       f"height={height},framerate=0/1,pixel-aspect-ratio=1/1")
         result = GstVideo.video_convert_sample(Gst.Sample.new(buffer, source, None, None),
                                                Gst.Caps.from_string(caps), 2 * Gst.SECOND)
@@ -97,18 +105,45 @@ class Picture:
         return self._convert(f"image/jpeg,width={max(1, round(self.width * scale))},"
                              f"height={max(1, round(self.height * scale))},pixel-aspect-ratio=1/1")
 
-    def closer(self, x, y):
-        """A crop of about a quarter of each side. Returns the JPEG and its edges from 0 to 1000."""
+    def framed(self, data=None, width=None, height=None):
+        """A JPEG in the size of FRAME for a model, and the shares of its width and height that the picture fills.
+
+        The picture is at the top left. In the middle, with a bar on each side, models miss more.
+        """
+        across, down = width or self.width, height or self.height
+        scale = min(FRAME[0] / across, FRAME[1] / down)
+        across, down = max(1, round(across * scale)), max(1, round(down * scale))
+        pixels = self._convert(f"video/x-raw,format=BGRx,width={across},height={down},pixel-aspect-ratio=1/1",
+                               data, width, height)
+        if across < FRAME[0]:
+            bar = bytes((FRAME[0] - across) * 4)
+            pixels = b"".join(pixels[at:at + across * 4] + bar for at in range(0, down * across * 4, across * 4))
+        pixels += bytes((FRAME[1] - down) * FRAME[0] * 4)
+        jpeg = self._convert(f"image/jpeg,width={FRAME[0]},height={FRAME[1]},pixel-aspect-ratio=1/1", pixels, *FRAME, "BGRx")
+        return jpeg, (across / FRAME[0], down / FRAME[1])
+
+    def closer(self, x, y, ring=False):
+        """A crop of about a quarter of each side. Returns the JPEG, its edges from 0 to 1000 and its shares of the frame.
+
+        `ring` draws a red ring around the point.
+        """
         width, height = min(max(self.width // 4, 320), self.width), min(max(self.height // 4, 240), self.height)
         left = min(max(int(x / 1000 * self.width - width / 2), 0), self.width - width)
         top = min(max(int(y / 1000 * self.height - height / 2), 0), self.height - height)
         crop = b"".join(self.data[row * self.stride + left * 4:row * self.stride + (left + width) * 4]
                         for row in range(top, top + height))
-        double = 2 if width <= 800 else 1
-        jpeg = self._convert(f"image/jpeg,width={width * double},height={height * double},pixel-aspect-ratio=1/1",
-                             crop, width, height)
+        if ring:
+            crop = bytearray(crop)
+            across, down = x / 1000 * self.width - left, y / 1000 * self.height - top
+            radius = max(width / 50, 6)
+            for row in range(max(int(down - radius) - 2, 0), min(int(down + radius) + 3, height)):
+                for column in range(max(int(across - radius) - 2, 0), min(int(across + radius) + 3, width)):
+                    if abs(((row - down) ** 2 + (column - across) ** 2) ** .5 - radius) <= max(radius / 8, 1):
+                        crop[(row * width + column) * 4:(row * width + column) * 4 + 4] = self._red
+            crop = bytes(crop)
+        jpeg, shares = self.framed(crop, width, height)
         edges = (left / self.width, top / self.height, (left + width) / self.width, (top + height) / self.height)
-        return jpeg, [e * 1000 for e in edges]
+        return jpeg, [e * 1000 for e in edges], shares
 
 
 class Eyes:
@@ -157,7 +192,7 @@ class Eyes:
                 return
             await asyncio.sleep(.03)
         if self._pipeline and self.latest:
-            self._timer = GLib.timeout_add(40, self._poll)
+            self._timer = GLib.timeout_add(15, self._poll)
 
     def _arrived(self, sink):
         """Runs in GStreamer's thread for every frame, so keep it short."""

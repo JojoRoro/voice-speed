@@ -5,7 +5,8 @@ happened so far and the newest picture of the shared screen. Reply with exactly 
 next single action, and nothing else.
 
 Coordinates x and y go from 0 to 1000 across the full picture. 0,0 is the top left, 1000,1000 the bottom right. \
-They are never pixels, so nothing is above 1000. Aim at the centre of the target.
+They are never pixels, so nothing is above 1000. Aim at the centre of the target. \
+A black bar at the right or bottom is not part of the screen.
 
 Actions:
 {"action":"click","x":0,"y":0,"target":"Search button","risk":"none"}
@@ -25,7 +26,8 @@ in the closer view, give x and y from 0 to 1000 across the closer view and add "
 {"action":"done","text":"..."}  finished, with the result or the answer to the question
 
 Rules:
-- "type" with x and y clicks the field first. Prefer that. Leave x, y and target out only if the field has focus.
+- "type" with x and y clicks the field first. Prefer that. Leave x, y and target out only if the field has focus. If the \
+field already contains something else, add "replace":true to write over it. Otherwise the text is added to it.
 - "risk" is one of: none, send, publish, buy, pay, delete, install, share, sign_in, security, permission, unsure. \
 Report honestly what this one action could do. If you are not certain that it is harmless, use unsure. \
 The user is asked before risky actions.

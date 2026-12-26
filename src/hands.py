@@ -15,6 +15,7 @@ from actions import MODIFIERS, character, keysym
 LEFT, RIGHT = 0x110, 0x111
 STEP = .016  # seconds between pointer positions
 HOLD = .015  # seconds that a key stays down
+PRESS = .03  # seconds that a mouse button stays down
 NEAR = 6  # the pointer counts as being at a place within this distance
 
 
@@ -147,7 +148,8 @@ class Hands:
         if not (0 <= target[0] < self.width and 0 <= target[1] < self.height):
             raise ValueError("outside the shared screen")
         start = self.position
-        steps = max(4, round(dist(start, target) / self.speed / STEP))
+        away = dist(start, target)
+        steps = 1 if away <= NEAR else max(3, round(away / self.speed / STEP))
         self._path.append((monotonic(), start))
         for n in range(1, steps + 1):
             t = n / steps
@@ -161,11 +163,12 @@ class Hands:
 
     async def click(self, button=LEFT, count=1):
         try:
-            for _ in range(count):
+            for n in range(count):
+                if n:
+                    await self._sleep(.07)
                 self._down("NotifyPointerButton", button)
-                await self._sleep(.05)
+                await self._sleep(PRESS)
                 self._up("NotifyPointerButton", button)
-                await self._sleep(.07)
         finally:
             self._release()
 

@@ -62,8 +62,9 @@ class Settings:
     remote_backup: dict = field(default_factory=lambda: {role: False for role in ROLES})
     mode: str = "supervised"  # called semi-safe in the app
     whole_screen: bool = False
-    pointer_speed: int = 900  # logical pixels per second
-    typing_delay: int = 40  # milliseconds per character
+    pointer_speed: int = 4000  # logical pixels per second
+    typing_delay: int = 10  # milliseconds per character
+    pace: int = 2  # which defaults the two above come from
     max_steps: int = 40
     max_minutes: int = 10
     max_usd: float = 0.5
@@ -119,6 +120,10 @@ def load(text):
         if other := {role: value for role, value in given.items() if role not in ROLES}:
             later[name] = other
         raw[name] = {**getattr(Settings(), name), **{role: given[role] for role in ROLES if role in given}}
+    if "pace" not in raw:  # saved when the defaults were slow, so these were probably never chosen
+        for name, slow in (("pointer_speed", 900), ("typing_delay", 40)):
+            if raw.get(name) == slow:
+                raw[name] = getattr(Settings(), name)
     result = Settings(**raw, later=later)
     result.providers = [_only_known(Provider, p) for p in result.providers]
     for provider in result.providers:

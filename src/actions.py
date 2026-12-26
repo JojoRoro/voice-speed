@@ -16,7 +16,7 @@ FIELDS = {
     "right_click": (POINT | {"target"}, {"view"}),
     "drag": (POINT | {"to_x", "to_y", "target"}, {"view"}),
     "scroll": (POINT | {"direction"}, {"amount", "view"}),
-    "type": ({"text"}, POINT | {"target", "enter", "view"}),
+    "type": ({"text"}, POINT | {"target", "enter", "replace", "view"}),
     "key": ({"keys"}, set()),
     "wait": ({"seconds"}, set()),
     "look": (set(), set()),
@@ -61,7 +61,7 @@ class Action:
     note: str = ""
 
     def __getattr__(self, name):
-        if name in ("x", "y", "to_x", "to_y", "text", "keys", "target", "enter", "direction",
+        if name in ("x", "y", "to_x", "to_y", "text", "keys", "target", "enter", "replace", "direction",
                     "amount", "seconds", "view"):
             return self.args.get(name)
         raise AttributeError(name)
@@ -128,6 +128,7 @@ def plain_answer(text):
 def parse(text):
     raw, around = _read(text)
     kind = raw.pop("action", None)
+    kind = "click" if kind == "left_click" else kind  # some models were trained with this name
     if not isinstance(kind, str) or kind not in FIELDS:
         raise Rejected("Unknown action.")
     required, optional = FIELDS[kind]
@@ -149,6 +150,14 @@ def parse(text):
         raise Rejected("Unexpected field: " + ", ".join(sorted(map(str, raw.keys() - required - optional)))[:80])
     if ("x" in raw) != ("y" in raw):
         raise Rejected("x and y belong together.")
+    if raw.get("replace") and "x" not in raw:
+        raise Rejected("replace needs the x and y of the field.")
+    if kind in ("click", "double_click", "right_click", "type") and raw.get("x") == raw.get("y") == 0:
+        raise Rejected("0,0 is only the example. Give the place of the target.")
+    # Some replies count from 0 to 1. Nobody aims within a thousandth of the corner, so this has only one meaning.
+    places = [raw[name] for name in ("x", "y", "to_x", "to_y") if name in raw]
+    if places and all(type(value) is float and 0 < value < 1 for value in places):
+        raw |= {name: raw[name] * 1000 for name in ("x", "y", "to_x", "to_y") if name in raw}
     for name, value in raw.items():
         _check(kind, name, value)
         if name in ("x", "y", "to_x", "to_y"):
@@ -160,16 +169,24 @@ def parse(text):
     return Action(kind, raw, risk, " ".join(said))
 
 
-def aimed(action, edges):
-    """The same action with coordinates of the full picture. `edges` are those of the closer view, or None."""
-    args = dict(action.args)
+def aimed(action, edges, full=(1, 1), closer=(1, 1)):
+    """The same action with coordinates of the screen. `edges` are those of the closer view, or None.
+
+    `full` and `closer` say which share of the width and height each picture fills. The rest of it is a black bar.
+    """
+    args, shares, within = dict(action.args), full, (0, 0, 1000, 1000)
     if args.pop("view", "full") == "closer":
         if not edges:
             raise Rejected("There is no closer view now. Use coordinates of the full picture.")
-        left, top, right, bottom = edges
-        for name, low, high in (("x", left, right), ("y", top, bottom), ("to_x", left, right), ("to_y", top, bottom)):
-            if name in args:
-                args[name] = round(low + args[name] * (high - low) / 1000, 1)
+        shares, within = closer, edges
+    left, top, right, bottom = within
+    for name, low, high, share in (("x", left, right, shares[0]), ("y", top, bottom, shares[1]),
+                                   ("to_x", left, right, shares[0]), ("to_y", top, bottom, shares[1])):
+        if name in args:
+            place = args[name] / share
+            if place > 1005:
+                raise Rejected("This point is in the black bar, which is not part of the screen.")
+            args[name] = round(low + min(place, 1000) * (high - low) / 1000, 1)
     return replace(action, args=args)
 
 
@@ -192,9 +209,9 @@ def _check(kind, name, value):
     elif name == "view":
         if value not in VIEWS:
             raise Rejected("view must be full or closer.")
-    elif name == "enter":
+    elif name in ("enter", "replace"):
         if type(value) is not bool:
-            raise Rejected("enter must be true or false.")
+            raise Rejected(f"{name} must be true or false.")
     elif name == "direction":
         if not isinstance(value, str) or value not in DIRECTIONS:
             raise Rejected("direction must be up, down, left or right.")
@@ -272,6 +289,8 @@ def describe(action):
             # A real line break follows the sign, so it cannot be confused with the character itself.
             text = a.text.replace("\n", "⏎\n").replace("\t", "⇥\t")
             first = f"Click {target}, then type" if at else "Type"
+            if a.replace:
+                first = f"Replace the line in {target} with"
             return f"{first} “{text}”" + (" and press Enter" if a.enter else "")
         case "key":
             return f"Press {chord(a.keys)}"
