@@ -16,7 +16,7 @@ VOICE_ROLES = ("speech", "speakers")  # these receive sound
 MODES = ("yolo", "supervised", "step", "look")
 # Which voices count while the microphone is left on: how many dB quieter than the user they may be.
 VOICES = {"all": None, "near": 12, "nearest": 9}
-LIMITS = {"pointer_speed": (200, 5000), "typing_delay": (1, 300), "max_steps": (1, 500),
+LIMITS = {"glide": (200, 5000), "letter_delay": (1, 300), "max_steps": (1, 500),
           "max_minutes": (1, 240), "max_usd": (0.01, 100.0), "max_talk_usd": (0.01, 100.0)}
 WHERE = ("always", "workspace")  # where a set of instructions counts
 COMMAND = ("chosen", "everyone")  # who may give tasks in a conference
@@ -62,9 +62,8 @@ class Settings:
     remote_backup: dict = field(default_factory=lambda: {role: False for role in ROLES})
     mode: str = "supervised"  # called semi-safe in the app
     whole_screen: bool = False
-    pointer_speed: int = 4000  # logical pixels per second
-    typing_delay: int = 10  # milliseconds per character
-    pace: int = 2  # which defaults the two above come from
+    glide: int = 4000  # speed of the pointer in logical pixels per second
+    letter_delay: int = 10  # milliseconds per character
     max_steps: int = 40
     max_minutes: int = 10
     max_usd: float = 0.5
@@ -120,10 +119,10 @@ def load(text):
         if other := {role: value for role, value in given.items() if role not in ROLES}:
             later[name] = other
         raw[name] = {**getattr(Settings(), name), **{role: given[role] for role in ROLES if role in given}}
-    if "pace" not in raw:  # saved when the defaults were slow, so these were probably never chosen
-        for name, slow in (("pointer_speed", 900), ("typing_delay", 40)):
-            if raw.get(name) == slow:
-                raw[name] = getattr(Settings(), name)
+    # Versions before 2026-12-26 have slower defaults under other names. They keep them, and what the user chose counts here.
+    for name, old, slow in (("glide", "pointer_speed", 900), ("letter_delay", "typing_delay", 40)):
+        if name not in raw and later.get(old, slow) != slow:
+            raw[name] = later[old]
     result = Settings(**raw, later=later)
     result.providers = [_only_known(Provider, p) for p in result.providers]
     for provider in result.providers:

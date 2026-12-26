@@ -777,7 +777,7 @@ class Window(Adw.ApplicationWindow):
                 raise Problem("The desktop did not say how large the shared screen is.")
             self.hands = Hands(lambda method, signature, *values:
                                sharer.send_input(node, method, signature, *values),
-                               size, settings.pointer_speed, settings.typing_delay, symbol,
+                               size, settings.glide, settings.letter_delay, symbol,
                                allowed=lambda: (settings.whole_screen or scope == "workspace") and settings.mode != "look",
                                notice=self._acting)
             self.eyes.on_resize = self.hands.resize
@@ -1223,7 +1223,7 @@ class Window(Adw.ApplicationWindow):
             self._let_go()
             self.mic.set_active(False)
         if self.hands:
-            self.hands.speed, self.hands.delay = settings.pointer_speed, settings.typing_delay / 1000
+            self.hands.speed, self.hands.delay = settings.glide, settings.letter_delay / 1000
             if settings.mode == "look" and self.hands.busy:
                 self.hands.interrupt("Look only was turned on.")
         if not settings.whole_screen:

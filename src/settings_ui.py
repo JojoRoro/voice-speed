@@ -1531,7 +1531,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             description="Visible pointer movement and readable typing pace.",
         )
         self._pointer_row = self._make_spin_row(
-            "pointer_speed",
+            "glide",
             "Pointer speed",
             "Pixels per second (lower is slower).",
             step=50,
@@ -1539,7 +1539,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             digits=0,
         )
         self._typing_row = self._make_spin_row(
-            "typing_delay",
+            "letter_delay",
             "Typing speed",
             "Milliseconds between characters (lower is faster).",
             step=1,

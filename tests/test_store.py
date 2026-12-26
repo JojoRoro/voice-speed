@@ -102,7 +102,7 @@ class StoreTests(unittest.TestCase):
         with open(self.path, encoding="utf-8") as file:
             newer = json.load(file)
         choice = {"provider": provider.id, "model": "ear", "reasoning": "lowest"}
-        newer |= {"mode": "telepathy", "voices": "whisper", "pointer_speed": 99999, "hats": [{"name": "a", "on": True}]}
+        newer |= {"mode": "telepathy", "voices": "whisper", "glide": 99999, "hats": [{"name": "a", "on": True}]}
         newer["roles"] |= {"future": [choice], "judge": [{**choice, "reasoning": "extreme", "more": 1}],
                            "planner": [{**choice, "provider": "gone"}]}
         newer["remote_backup"]["future"] = True
@@ -112,7 +112,7 @@ class StoreTests(unittest.TestCase):
         store = Store(self.path, self.vault)
         self.assertIsNone(store.problem)
         settings = store.settings
-        self.assertEqual((settings.mode, settings.voices, settings.pointer_speed), ("supervised", "near", 5000))
+        self.assertEqual((settings.mode, settings.voices, settings.glide), ("supervised", "near", 5000))
         self.assertEqual(settings.roles, {"actor": [Choice(provider.id, "seer")], "judge": [Choice(provider.id, "ear")],
                                           "planner": [], "speech": [], "listener": [], "speakers": []})
         settings.max_steps = 9
@@ -124,17 +124,21 @@ class StoreTests(unittest.TestCase):
         store.save()  # again, because saving must not use anything up
         self.assertEqual(Store(self.path, self.vault).settings, settings)
 
-    def test_the_old_slow_defaults_are_replaced_once(self):
+    def test_older_versions_keep_their_own_speed(self):
+        """Their defaults are slower. Only what the user chose there counts here too."""
         self.store.save()
         for old, new in (((900, 40), (4000, 10)), ((900, 25), (4000, 25)), ((600, 40), (600, 10))):
+            before = {"pointer_speed": old[0], "typing_delay": old[1]}
             with open(self.path, "w", encoding="utf-8") as file:
-                json.dump({"pointer_speed": old[0], "typing_delay": old[1]}, file)
-            settings = Store(self.path, self.vault).settings
-            self.assertEqual((settings.pointer_speed, settings.typing_delay), new)
-        self.store.settings.pointer_speed, self.store.settings.typing_delay = 900, 40  # chosen now
-        self.store.save()
-        settings = Store(self.path, self.vault).settings
-        self.assertEqual((settings.pointer_speed, settings.typing_delay), (900, 40))
+                json.dump(before, file)
+            store = Store(self.path, self.vault)
+            self.assertEqual((store.settings.glide, store.settings.letter_delay), new)
+            store.settings.glide = 900
+            store.save()
+            with open(self.path, encoding="utf-8") as file:
+                saved = json.load(file)
+            self.assertEqual({name: saved[name] for name in before}, before)
+            self.assertEqual(Store(self.path, self.vault).settings.glide, 900)
 
     def test_instructions(self):
         settings = self.store.settings
