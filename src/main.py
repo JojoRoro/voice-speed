@@ -37,7 +37,7 @@ from store import VOICE_ROLES, VOICES, Store, Vault
 from tasks import spawn
 from version import VERSION
 from voice import Recorder
-from words import CLEAR, NOTHING, PAUSE, STOP, YES, bare
+from words import CLEAR, NO, NOTHING, PAUSE, STOP, YES, bare, goes_on
 from workspace import Workspace
 
 STATES = {
@@ -102,6 +102,7 @@ class Window(Adw.ApplicationWindow):
         self.following = True  # keep the newest log entry in view, until the user scrolls up
         self.unshown = []  # entries without a row yet
         self.past = deque(maxlen=3)  # what the last tasks did, one list of notes for each
+        self.unfinished = None  # the agent of the last task, if that ended before it was done
         self.receivers = set()  # addresses that know about them
         self.floating = False  # KDE keeps our small bar on top, see tools/start.sh
         self.hold = 0.0  # the agent does not act before this time, because the user types or reaches for the bar
@@ -490,7 +491,8 @@ class Window(Adw.ApplicationWindow):
         if self.task or not self.store.settings.roles["actor"]:
             return False
         self.log("request", text)
-        self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()]))
+        again = self.unfinished if goes_on(text) else None
+        self.task = spawn(self._work(text, SCOPES[self.scope_choice.get_selected()], again))
         self.refresh()
         return True
 
@@ -522,8 +524,8 @@ class Window(Adw.ApplicationWindow):
                 self.where = "Still sharing. Press Stop to end it." if self.portal else ""
                 self.state("idle")
 
-    async def _work(self, goal, scope):
-        """One task from the request to the result. Stopping cancels it at any point."""
+    async def _work(self, goal, scope, again=None):
+        """One task from the request to the result. Stopping cancels it at any point. `again`: see _one_task."""
         well = False
         try:
             if not self.portal and not await self._open_session(scope):
@@ -531,7 +533,7 @@ class Window(Adw.ApplicationWindow):
                 return
             if self.floating:
                 self._compact(True)
-            await self._one_task(goal)
+            await self._one_task(goal, again)
             well = True
         except (Problem, ModelError) as error:
             self.log("problem", str(error))
@@ -552,24 +554,38 @@ class Window(Adw.ApplicationWindow):
                 self.where = ("Still sharing. Press Stop to end it." if self.portal else "")
                 self.state("idle")
 
-    async def _one_task(self, goal):
-        """Let the agent do it with the open session. Returns its closing text."""
+    async def _one_task(self, goal, again=None):
+        """Let the agent do it with the open session. Returns its closing text.
+
+        `again` is the agent of an unfinished task that the user wants to go on with.
+        """
         memory = self.past  # clear() replaces it
         settings, scope = self.store.settings, self.scope
         self.log("session", self._models())
         past = self._earlier()
         agent = self.agent = Agent(goal, self.client, self.eyes, self.hands, self, settings, past,
                                    extra=lambda: prompts.extra(scope, settings.instructions(scope)))
+        if again and again is self.unfinished:  # _earlier may have dropped it
+            agent.follow(again, goal)
+            if memory:
+                memory.pop()  # its short version
+            self.log("session", f"Going on with the unfinished task: {agent.goal}")
         self.refresh()
         well, result = False, "It ended early, before it was complete."
         try:
             text = await agent.run()
-            well, result = True, f"Its result: {text}"
-            self.notify_user("Finished", text)
+            well = not agent.cut
+            if well:
+                result = f"Its result: {text}"
+            self.notify_user("Finished" if well else "The task ended", text)
             return text
         finally:
-            steps = " / ".join(note[:200] for note in agent.notes[len(past):][-4:])
-            memory.append([f"Earlier task: {goal}", result, *([] if well else [f"Its last steps: {steps}"])])
+            steps = " / ".join(note[:200] for note in agent.notes[agent.first:][-4:])
+            first, *later = agent.wishes()
+            memory.append([f"Earlier {first[0].lower()}{first[1:]}", *later, result,
+                           *([] if well else [f"Its last steps: {steps}"])])
+            if memory is self.past:
+                self.unfinished = None if well else agent
 
     # The conference, see meeting.py
 
@@ -693,6 +709,7 @@ class Window(Adw.ApplicationWindow):
                      for role in ("actor", "judge", "planner") for choice in roles[role]}
         if not receivers <= self.receivers:
             self.past.clear()
+            self.unfinished = None
         self.receivers = receivers
         return [note for task in self.past for note in task]
 
@@ -958,6 +975,17 @@ class Window(Adw.ApplicationWindow):
         return text
 
     async def more(self, reached):
+        if not self.meeting:  # there, what people say is not an answer
+            self.log("say", f"This task has used {reached}. Should I go on?")
+            self.state("asking", "Say or type yes or no, or press Continue. The limits are in the settings.")
+            self.notify_user("Should I go on?", f"This task has used {reached}.")
+            while (words := bare(text := await self._answer())) in PAUSE:
+                pass
+            if words in NO:
+                return False
+            if words and words not in YES and not goes_on(text, alone=True):
+                self.agent.tell(text)  # more wishes also mean that it should go on
+            return True
         self.state("asking", f"Limit reached: {reached}")
         self.notify_user("Limit reached", reached)
         return await self._confirm("Limit reached", f"This task has used {reached}. Continue with the same "
@@ -1137,7 +1165,7 @@ class Window(Adw.ApplicationWindow):
             self.hands.interrupt("Cleared by you.")
         if task:
             task.cancel()
-        self.past = deque(maxlen=3)
+        self.past, self.unfinished = deque(maxlen=3), None
         self.entries.clear()
         self.unshown.clear()
         self.rows.remove_all()

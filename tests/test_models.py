@@ -586,6 +586,24 @@ class ModelTests(unittest.TestCase):
                       b'filename="voice.wav"', b"RIFF-fake"):
             self.assertIn(field, body)
 
+    def test_names_for_speech_models(self):
+        self.store.settings.roles["speech"] = [self.preferred]
+        self.store.settings.names = " digitec, Galaxus ,, digitec"
+        self.one.responses += [{"text": "a"}, {"text": "b"}, (400, {}), {"text": "c"}, {"text": "d"}, (401, {})]
+        self.run_async(self.client.transcribe(b"RIFF-fake"))
+        self.assertNotIn(b"keyterms", self.one.calls[-1][2])  # only OpenRouter knows it
+        with patch.object(Provider, "openrouter", True):
+            self.assertEqual(self.run_async(self.client.transcribe(b"RIFF-fake")), "b")
+            body = self.one.calls[-1][2]
+            self.assertEqual((body.count(b'name="keyterms[]"'), b"digitec" in body, b"Galaxus" in body), (2, True, True))
+            self.assertEqual(self.run_async(self.client.transcribe(b"RIFF-fake")), "c")  # this model refused the names
+            self.assertEqual(self.run_async(self.client.transcribe(b"RIFF-fake")), "d")
+            self.assertEqual([b"keyterms" in call[2] for call in self.one.calls], [False, True, True, False, False])
+            self.client.wordless.clear()
+            with self.assertRaises(ModelError):
+                self.run_async(self.client.transcribe(b"RIFF-fake"))
+        self.assertEqual(len(self.one.calls), 6)
+
     def test_who_said_what(self):
         self.store.settings.roles["speakers"] = [self.preferred]
         words = [{"word": w, "start": n, "end": n + 1, "speaker": s} for n, (w, s) in

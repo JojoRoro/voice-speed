@@ -68,6 +68,7 @@ class Settings:
     max_minutes: int = 10
     max_usd: float = 0.5
     voices: str = "near"
+    names: str = ""  # words that the speech model should know, with commas between them
     rules: list = field(default_factory=list)
     command: str = "chosen"
     help: str = "asked"
@@ -79,6 +80,11 @@ class Settings:
     disclosed: list = field(default_factory=list)
     # What only a newer version knows. It is kept, so that switching between releases loses nothing.
     later: dict = field(default_factory=dict)
+
+    def known_words(self):
+        """What to tell speech models. OpenRouter takes up to 100 characters each, and models often up to 100 words."""
+        words = (" ".join(word.split()) for word in self.names.replace("\n", ",").split(","))
+        return [word for word in dict.fromkeys(words) if word and len(word) <= 100][:100]
 
     def instructions(self, scope):
         """What the user wants the models to know with this scope."""
@@ -141,7 +147,7 @@ def load(text):
     if any(type(value) is not bool for value in (result.whole_screen, result.computer_sound, result.only_bar,
                                                 *(r.on for r in result.rules))):
         raise ValueError("bad control settings")
-    if any(type(value) is not str for value in (result.called, *(t for r in result.rules for t in (r.name, r.text)))):
+    if any(type(value) is not str for value in (result.called, result.names, *(t for r in result.rules for t in (r.name, r.text)))):
         raise ValueError("bad text")
     for name, (low, high) in LIMITS.items():
         if type(getattr(result, name)) not in (int, float):

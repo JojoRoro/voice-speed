@@ -91,6 +91,12 @@ class ParsingTests(unittest.TestCase):
         for text in ('{"action":"click","x":1,"y":2,"risk":"none"}', '{"action":"zoom","x":1,"y":2,"target":["Send"]}'):
             self.assertRaises(Rejected, parse, text)
 
+    def test_zoom_to_an_area(self):
+        window = aimed(parse('{"action":"zoom","x":0,"y":0,"to_x":500,"to_y":800}'), None, (1, .8))
+        self.assertEqual(window.args, {"x": 0, "y": 0, "to_x": 500, "to_y": 1000})
+        self.assertEqual(describe(window), "Look closer at the area at the left and stay there")
+        self.assertRaises(Rejected, parse, '{"action":"zoom","x":0,"y":0,"to_x":500}')
+
     def test_aim_in_the_closer_view(self):
         edges = [500, 0, 750, 250.4]
         self.assertEqual(aimed(click(x=500, y=1000, view="closer"), edges).args, {"x": 625, "y": 250.4, "target": "OK"})

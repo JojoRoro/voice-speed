@@ -45,8 +45,8 @@ class Picture:
     def marked(self, x, y):
         return "marked", x, y
 
-    def closer(self, x, y, ring=False):
-        return b"closer", [0, 0, 250, 250], (1, .5)
+    def closer(self, edges, ring=None):
+        return b"closer", (1, .5)
 
     def framed(self):
         return self.jpeg(), self.shares
@@ -551,7 +551,7 @@ class RecoveryTests(unittest.TestCase):
     def test_click_in_the_closer_view(self):
         inside = click(500, 500, view="closer")  # the lower half of the fake closer view is a black bar
         world = World({"action": "zoom", "x": 100, "y": 100}, inside, inside, DONE)
-        world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (125, 250))
+        world.on_event = lambda kind: kind == "PointerButton" and self.assertEqual(world.pointer, (160, 250))
         world.run()
         self.assertEqual(world.events, PRESSES)
         self.assertIn("no closer view now", world.logged("problem")[0])
@@ -878,17 +878,123 @@ class SpeedTests(unittest.TestCase):
     def test_a_click_without_effect_shows_where_it_landed(self):
         rings = []
 
-        def closer(_self, *place, ring=False):
-            rings.append((place, ring))
-            return b"closer", [0, 0, 250, 250], (1, 1)
+        def closer(_self, edges, ring=None):
+            rings.append((edges, ring))
+            return b"closer", (1, 1)
         world = World(click(), click(320, 400), {"action": "zoom", "x": 9, "y": 9}, DONE)
         world.dead = True
         with patch.object(Picture, "closer", closer):
             world.run()
-        self.assertEqual(rings[:3], [((300, 400), True), ((320, 400), True), ((9, 9), False)])
+        self.assertEqual(rings[:3], [((140, 275, 460, 525), (300, 400)), ((160, 275, 480, 525), (320, 400)), ((0, 0, 320, 250), None)])
+
+
+class LargeScreenTests(unittest.TestCase):
+    WINDOW = {"action": "zoom", "x": 340, "y": 0, "to_x": 660, "to_y": 1000}
+
+    def play(self, *script, size=(5120, 1440), dead=False, **more):
+        """Returns the world and, for each request, the edges of the closer view."""
+        views = []
+
+        def closer(_self, edges, ring=None):
+            views.append(tuple(round(edge) for edge in edges))
+            return b"closer", (1, 1)
+        world = World(*script, **more)
+        if world.hands:
+            world.hands.width, world.hands.height = size
+        world.size, world.dead, real = size, dead, world.agent._actor_messages
+        world.send_real, world.views, world.texts = world.send, [], []
+
+        def send(method, signature, *values):
+            world.send_real(method, signature, *values)
+            if method == "NotifyPointerMotionAbsolute":
+                world.pointer = values[0] / size[0] * 1000, values[1] / size[1] * 1000
+        if world.hands:
+            world.hands._send = send
+
+        async def messages():
+            count, result = len(views), await real()
+            world.views.append(views[-1] if len(views) > count else None)
+            world.texts.append(" ".join(part.get("text", "") for part in result[1]["content"]))
+            return result
+        world.agent._actor_messages = messages
+        with patch.object(Picture, "width", size[0]), patch.object(Picture, "height", size[1]), patch.object(Picture, "closer", closer):
+            world.run()
+        return world
+
+    def test_one_zoom_to_a_window_lasts(self):
+        world = self.play(self.WINDOW, click(500, 500, view="closer"), click(100, 100, view="closer"), {"action": "look"}, DONE)
+        window = (275, 0, 725, 1000)  # as high as the screen, and in the shape of what the model sees
+        self.assertEqual(world.views, [None, window, window, window, window])
+        self.assertEqual(len(world.events), 4)
+        self.assertIn("very large", world.texts[0])
+        self.assertNotIn("very large", world.texts[1])
+        self.assertIn("You keep it", world.texts[1])
+
+    def test_an_action_elsewhere_ends_it(self):
+        world = self.play(self.WINDOW, click(20, 980), DONE)
+        self.assertEqual((world.views[1] is None, world.views[2], len(world.events)), (False, None, 2))
+
+    def test_a_menu_elsewhere_ends_it(self):
+        world = World()
+        real = module.cells
+        corner = {(x, y) for x in range(5) for y in range(12, 18)}
+        with patch.object(module, "cells", lambda a, b: corner if real(a, b) else set()):
+            world = self.play(self.WINDOW, {"action": "key", "keys": ["f1"], "risk": "none"}, DONE)
+        self.assertEqual(world.views[2], None)
+
+    def test_a_closer_look_at_a_point_leaves_its_surroundings_in_view(self):
+        world = self.play({"action": "zoom", "x": 500, "y": 500}, click(500, 500, view="closer"), DONE)
+        self.assertEqual(world.views, [None, (422, 326, 578, 674), (383, 240, 617, 760)])
+        # Within a window, the window comes back.
+        world = self.play(self.WINDOW, {"action": "zoom", "x": 500, "y": 500}, click(500, 500, view="closer"), DONE)
+        self.assertEqual(world.views[1:], [(275, 0, 725, 1000), (422, 326, 578, 674), (275, 0, 725, 1000)])
+
+    def test_small_screens_stay_as_they_were(self):
+        for size in ((1280, 800), (1366, 768), (1600, 1000)):
+            world = self.play({"action": "zoom", "x": 500, "y": 500}, click(500, 500, view="closer"), DONE, size=size)
+            self.assertEqual((world.views[0], world.views[2]), (None, None), size)
+            self.assertNotIn("very large", " ".join(world.texts))
+        self.assertEqual(self.play({**self.WINDOW, "x": 0, "to_x": 950}, DONE, size=(1920, 1080)).views, [None, None])
+        self.assertNotIn("very large", self.play(DONE, size=(1920, 1080)).texts[0])
+
+    def test_a_new_window_counts_as_much_as_on_a_normal_screen(self):
+        world = World()
+        dialog = {(x, y) for x in range(4) for y in range(3)}
+        world.agent.restless = set()
+        picture = types.SimpleNamespace(thumb=lambda: b"")
+        for size, noticed in (((5120, 1440), True), ((1920, 1200), False)):
+            world.hands.width, world.hands.height = size
+            with patch.object(module, "cells", return_value=dialog):
+                self.assertEqual(world.agent._share(picture, picture) > module.FEW, noticed)
+
+    def test_zooming_takes_no_time_and_no_steps(self):
+        zoom = {"action": "zoom", "x": 100, "y": 100}
+        world = World(zoom, zoom, click(), DONE, steps=2)
+        self.assertEqual(world.run(), "Finished")
+        world = World(zoom, DONE)
+        world.run()
+        self.assertLess(world.now, .5)
+        world = World(*[zoom] * 9, steps=2)  # but not endlessly
+        world.run()
+        self.assertEqual((world.asked, len(world.stories)), (["2 steps"], 5))
 
 
 class LimitTests(unittest.TestCase):
+    def test_going_on_with_an_unfinished_task(self):
+        world = World(click(), DONE, steps=1)
+        world.agent.tell("Only 8 TB and more")
+        self.assertEqual((world.run(), world.agent.cut), ("Stopped at the limit.", True))
+        self.assertEqual(world.agent.wishes(), ["Task: Do it", "The user adds: Only 8 TB and more"])
+        again = World(DONE)
+        again.agent.goal = "Continuó."
+        again.agent.follow(world.agent, "Continuó.")
+        self.assertEqual((again.run(), again.agent.cut), ("Finished", False))
+        story = again.stories[0][1]
+        self.assertTrue(story.startswith("Task from the user: Do it\n"))
+        for part in ("Only 8 TB and more", "Click “Button”", "interrupted here", "The user says: Continuó."):
+            self.assertIn(part, story)
+        self.assertEqual(again.agent.wishes()[1:], ["The user adds: Only 8 TB and more", "The user says: Continuó."])
+
     def test_limits(self):
         look = {"action": "look"}
         for limits, reached in (({"steps": 2}, "2 steps"), ({"usd": .02}, "$0.02")):

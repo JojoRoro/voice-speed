@@ -18,7 +18,7 @@ from actions import DIRECTIONS, INPUT, Rejected, aimed, describe, is_secret, mus
     plain_answer, triage
 from hands import NEAR, RIGHT, TakenOver
 import prompts
-from vision import CELLS, Loops, cells, changed, replaced
+from vision import CELLS, FRAME, Loops, around, cells, changed, fitted, inside, outside, replaced
 
 VERDICTS = ("progress", "stuck", "done", "not done", "risky")
 # Shares of the screen that changed. FEW counts while the model thinks. SOME counts from then until a key,
@@ -28,6 +28,14 @@ FEW, SOME, MUCH, MOST = .04, .1, .25, .4
 # After an action, in seconds: how long to wait for any change, for more than a small one, for calm, and at most.
 NOTHING, LITTLE, CALM, LONGEST = .5, .3, .1, 1.2
 REST = .4  # seconds after an action that did not happen
+# Sizes in logical pixels, which stand for what people can read, whatever the screen.
+NORMAL = 1920 * 1300  # screens up to this size are judged as a whole, larger ones as if they had this size
+SPOT = 800, 500  # the most that a closer view of one point shows
+AREA = 1200, 750  # what stays in view after a closer look and an action there
+LEAST = 640, 400  # the smallest area that a model can ask for
+SMALL = .7  # with less than this of its normal size, text in the full picture is hard to read
+WORTH, CLEARLY = 1.2, 1.4  # how much larger than in the full picture an area must be: when asked for, and by itself
+LOOKS = 3  # this many closer looks in a row do not count as steps
 DWELL = .08  # seconds between the last look and the input, in which a new window or the user's hand would show
 
 
@@ -96,6 +104,8 @@ class Agent:
         self.seen = self.earlier = None  # the picture behind the current decision, and an older one
         self.closer = None  # the point the model looks at more closely, until its next action
         self.missed = False  # that point is where a click had no effect
+        self.area = None  # edges of the part of the screen that stays in view, such as one window
+        self.free = self.looks = 0  # steps that do not count, and closer looks in a row
         self.view = None  # edges of the closer view that the model has right now
         self.shares = (1, 1), (1, 1)  # how much of the full picture and the closer view is not a black bar
         self.field = self.typed = ""  # where the agent wrote last and what, until it does something else
@@ -103,6 +113,9 @@ class Agent:
         self.pausing = False
         self.fresh = False  # the last step was an action, and the screen was watched after it
         self.lively = set()  # cells that did not come to rest after it
+        self.idle = False  # the last step did nothing that could change the screen
+        self.first = len(self.notes)  # where the notes of this task begin
+        self.cut = False  # the task ended at a limit
         self.checking = None  # a check of the judge that runs while the agent goes on
         self.told = False  # the user added something that the model has not seen yet
         self.news = asyncio.Event()  # set together with one of these two
@@ -117,6 +130,16 @@ class Agent:
         self.told = True
         self.loops.failed = False  # a step that was cut short for these words is no failure
         self.news.set()
+
+    def wishes(self):
+        """Everything the user wanted from this task, in their own words."""
+        return [f"Task: {self.goal}", *(note for note in self.notes[self.first:] if isinstance(note, Said))]
+
+    def follow(self, other, words):
+        """Go on with the task of another agent that ended before it was done."""
+        self.goal, self.first, self.area = other.goal, other.first, other.area
+        self.notes = [*other.notes, "The task was interrupted here, before it was complete.", Said(f"The user says: {words}"),
+                      "So the task goes on from where it was, with everything the user asked for. The screen may have changed."]
 
     def pause(self):
         self.pausing = True
@@ -167,6 +190,7 @@ class Agent:
     async def _step(self):
         """One reply of the model and what follows from it. Returns the closing text at the end of the task."""
         if not await self._within_limits(self.steps):
+            self.cut = True
             return "Stopped at the limit."
         await self._routine_result()
         self.steps += 1
@@ -187,11 +211,16 @@ class Agent:
                 self.notes.append(f"Your reply was rejected and nothing happened: {error} {prompts.REMINDER}")
                 await self._trouble(self.loops.reject())
                 return None
-        self.fresh = False
+        self.fresh, self.idle = False, action.kind in ("zoom", "say")
+        self.looks = self.looks + 1 if action.kind == "zoom" else 0
+        if 0 < self.looks <= LOOKS:
+            self.free += 1
         if action.kind in INPUT:
-            self.closer, self.missed = None, False
+            spot, self.closer, self.missed = self.closer if not self.missed else None, None, False
             if not await self._within_limits(self.steps - 1):  # the reply itself may have used up the rest
+                self.cut = True
                 return "Stopped at the limit."
+            self._stay(action, spot)
             await self._act(action)
             if self.steps % 5 == 0:
                 self._routine_check()
@@ -237,7 +266,7 @@ class Agent:
             self.cost_known = False
         else:
             self.cost += reply.cost
-        self.ui.spent(self.cost, self.cost_known, self.steps)
+        self.ui.spent(self.cost, self.cost_known, self.steps - self.free)
         return reply.text
 
     async def _picture(self):
@@ -264,6 +293,10 @@ class Agent:
         """
         if self.fresh and self.ui.unseen():  # right after an action, that was watched already
             again, third, self.ours = set(self.lively), self._look(), set()
+        elif self.idle and self.ui.unseen() and self.seen and self.replied:  # the model's own time was long enough
+            third, self.ours = self._look(), set()
+            first = cells(self.seen.thumb(), self.replied.thumb())
+            again = first & (self.restless | cells(self.replied.thumb(), third.thumb()))
         else:
             first = self._look()
             await self.sleep(.15)  # our own window redraws now, see main.Window.log
@@ -292,17 +325,62 @@ class Agent:
         self.shares = full, (1, 1)
         content = [_text(f"Task from the user: {self.goal}\n\nSo far:\n{self._story()}\n\n{self._where()}Newest picture:"),
                    _image(jpeg)]
-        if self.closer:
-            jpeg, self.view, closer = self.seen.closer(*self.closer, ring=self.missed)
+        if self.closer or self.area:
+            self.view = self._around(*self.closer) if self.closer else self.area
+            jpeg, closer = self.seen.closer(self.view, self.closer if self.missed else None)
             self.shares = full, closer
             content += [_text(("The red ring in the next picture is where your last click landed. If the target is somewhere "
-                               "else in it, aim there. " if self.missed else "") + "Closer view of the area from x {0:.0f} to {2:.0f} and y {1:.0f} to {3:.0f}. "
+                               "else in it, aim there. " if self.missed else "") +
+                              "Closer view of the area from x {0:.0f} to {2:.0f} and y {1:.0f} to {3:.0f}. ".format(
+                                  *self._shown(*self.view[:2]), *self._shown(*self.view[2:])) +
+                              ("" if self.closer else "You keep it after each action, so you need no zoom for what it shows. ") +
                               "To aim at something in it, give x and y from 0 to 1000 across this closer view and "
-                              'add "view":"closer".'.format(*self._shown(*self.view[:2]), *self._shown(*self.view[2:]))),
+                              'add "view":"closer".'),
                         _image(jpeg)]
+        elif self._shrunk() < SMALL:
+            content.append(_text(prompts.LARGE))
         content.append(_text(prompts.REMINDER))
         system = prompts.ACTOR + ("" if self.can_act else prompts.LOOK_ONLY) + self.extra()
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
+
+    # What the model sees more closely
+
+    def _scale(self):
+        """Pixels of the picture per logical pixel."""
+        size = self.hands and (self.hands.width, self.hands.height) or getattr(self.eyes, "size", None)
+        return self.seen.width / size[0] if size else 1
+
+    def _larger(self, edges=(0, 0, 1000, 1000)):
+        """How many pixels in the model's picture one pixel of this area becomes."""
+        return min(FRAME[0] / (edges[2] - edges[0]) / self.seen.width, FRAME[1] / (edges[3] - edges[1]) / self.seen.height) * 1000
+
+    def _shrunk(self):
+        """The size of things in the full picture, compared to their normal size."""
+        return self._larger() * self._scale()
+
+    def _around(self, x, y):
+        """Edges of the closer view of one point: a quarter of each side, but in a useful shape on very wide screens."""
+        size, scale = (self.seen.width, self.seen.height), self._scale()
+        across = min(max(size[0] / 4, 320), SPOT[0] * scale)
+        down = max(min(max(size[1] / 4, 240), SPOT[1] * scale), across * FRAME[1] / FRAME[0])
+        return around(size, x, y, (across, down))
+
+    def _keep(self, edges, worth):
+        """Let an area stay in view, if it shows things clearly larger than the full picture does."""
+        if self._larger(edges) < worth * self._larger():
+            return False
+        self.area = edges
+        return True
+
+    def _stay(self, action, spot):
+        """Keep showing where the agent works, so that it does not have to look closer again before each action."""
+        if action.x is None:
+            return
+        if self.area and not inside(self.area, action.x, action.y):
+            self.area = None
+        if spot and not self.area and inside(self._around(*spot), action.x, action.y):
+            scale = self._scale()
+            self._keep(around((self.seen.width, self.seen.height), action.x, action.y, [side * scale for side in AREA]), CLEARLY)
 
     def _where(self):
         if self.eyes.pointer is None:
@@ -318,7 +396,10 @@ class Agent:
         content = [_text(f"Task from the user: {self.goal}\n{self.extra()}\n\nRecent actions:\n{self._story()}\n{extra}")]
         if self.earlier:
             content += [_text("Earlier picture:"), _image(self.earlier.jpeg(1000))]
-        content += [_text("Newest picture:"), _image((await self._picture()).jpeg())]
+        picture = await self._picture()
+        content += [_text("Newest picture:"), _image(picture.jpeg())]
+        if self.area and self._shrunk() < SMALL:
+            content += [_text("A part of it, larger:"), _image(picture.closer(self.area)[0])]
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
 
     def _has(self, role):
@@ -358,11 +439,18 @@ class Agent:
         else:
             self.ui.log("action", text)
             spot = (action.x, action.y) if action.kind == "zoom" else None
-            if spot and self.closer and dist(spot, self.closer) < 60:
+            if spot and action.to_x is not None:
+                size, scale = (self.seen.width, self.seen.height), self._scale()
+                edges = fitted(size, (*spot, action.to_x, action.to_y), FRAME, [side * scale for side in LEAST])
+                if not self._keep(edges, WORTH):
+                    text += ". That is nearly the whole screen, so it cannot be shown larger. Go on without it, or choose a smaller area"
+                spot = None
+            elif spot and self.closer and dist(spot, self.closer) < 60:
                 text += ". You already had this closer view, so use what it shows"
             self.notes.append(text)
             self.closer, self.missed = spot, False
-            await self._unless_news(self.sleep(action.seconds if action.kind == "wait" else .3))
+            if action.kind != "zoom":  # that needs no new picture, so there is nothing to wait for
+                await self._unless_news(self.sleep(action.seconds if action.kind == "wait" else .3))
 
     async def _really_done(self, action):
         problem = self.loops.done()
@@ -496,7 +584,7 @@ class Agent:
                        _image(self.seen.jpeg())]
             if action.x is not None:
                 content += [_text(f"Closer view around the target at x {action.x:g}, y {action.y:g}:"),
-                            _image(self.seen.closer(action.x, action.y)[0])]
+                            _image(self.seen.closer(self._around(action.x, action.y))[0])]
             return [{"role": "system", "content": prompts.CHECK}, {"role": "user", "content": content}]
 
         try:
@@ -539,6 +627,8 @@ class Agent:
         after = await self._settled()
         self.fresh = True
         effect = cells(before.thumb(), after.thumb()) - self.loops.moving
+        if self.area and len(elsewhere := outside(self.area, effect)) >= 12 and len(elsewhere) > len(effect) * .6:
+            self.area = None  # a menu or window opened somewhere else
         if a.x is not None and not effect:
             scale = self.seen.width / self.hands.width
             near = (a.x, a.y, int(160 * scale), int(100 * scale))
@@ -650,8 +740,11 @@ class Agent:
         return True
 
     def _share(self, before, after):
-        """Share of the calm part of the screen that differs."""
-        calm = max(CELLS - len(self.restless), CELLS / 2)
+        """Share of the calm part of the screen that differs.
+
+        A new window covers little of a very large screen, so there it counts as much as on a normal one.
+        """
+        calm = min(max(CELLS - len(self.restless), CELLS / 2), CELLS * NORMAL / (self.hands.width * self.hands.height))
         return len(cells(before.thumb(), after.thumb()) - self.restless) / calm
 
     async def _reach(self, x, y):
@@ -759,6 +852,7 @@ class Agent:
     def _reached(self, steps):
         """The limit that is used up after this many complete steps, or None."""
         s = self.settings
+        steps -= self.free
         if steps >= s.max_steps:
             return f"{steps} steps"
         if (self.clock() - self.started - self.waited) / 60 >= s.max_minutes:
@@ -774,7 +868,7 @@ class Agent:
         self.ui.log("problem", f"Limit reached: {reached}.")
         if not await self._user(self.ui.more(reached)):
             return False
-        self.steps, self.cost, self.started, self.waited = 0, 0.0, self.clock(), 0.0
+        self.steps, self.free, self.cost, self.started, self.waited = 0, 0, 0.0, self.clock(), 0.0
         return True
 
     async def _pause(self, reason):

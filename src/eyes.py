@@ -14,14 +14,11 @@ gi.require_version("GstApp", "1.0")
 gi.require_version("GstVideo", "1.0")
 from gi.repository import Gdk, GLib, Gst, GstApp, GstVideo  # noqa: F401, GstApp adds the sink methods
 
-from vision import THUMB
+from vision import FRAME, THUMB
 
 FORMATS = {"BGRx": Gdk.MemoryFormat.B8G8R8X8, "BGRA": Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
            "RGBx": Gdk.MemoryFormat.R8G8B8X8, "RGBA": Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED}
 LARGEST = 256 * 1024**2
-# What a model sees is always this large. Inkling aims well in this size and shape, and often misses in others: it hit 38
-# of 44 targets on a 1280x800 screen that was enlarged to it, and 12 without that. Whatever is missing becomes black.
-FRAME = 1600, 1000
 
 
 class Picture:
@@ -122,28 +119,26 @@ class Picture:
         jpeg = self._convert(f"image/jpeg,width={FRAME[0]},height={FRAME[1]},pixel-aspect-ratio=1/1", pixels, *FRAME, "BGRx")
         return jpeg, (across / FRAME[0], down / FRAME[1])
 
-    def closer(self, x, y, ring=False):
-        """A crop of about a quarter of each side. Returns the JPEG, its edges from 0 to 1000 and its shares of the frame.
+    def closer(self, edges, ring=None):
+        """A crop between these edges, from 0 to 1000. Returns the JPEG and its shares of the frame.
 
-        `ring` draws a red ring around the point.
+        `ring` is a point that gets a red ring around it.
         """
-        width, height = min(max(self.width // 4, 320), self.width), min(max(self.height // 4, 240), self.height)
-        left = min(max(int(x / 1000 * self.width - width / 2), 0), self.width - width)
-        top = min(max(int(y / 1000 * self.height - height / 2), 0), self.height - height)
-        crop = b"".join(self.data[row * self.stride + left * 4:row * self.stride + (left + width) * 4]
-                        for row in range(top, top + height))
+        left, right = (round(edge / 1000 * self.width) for edge in edges[::2])
+        top, bottom = (round(edge / 1000 * self.height) for edge in edges[1::2])
+        width, height = right - left, bottom - top
+        crop = b"".join(self.data[row * self.stride + left * 4:row * self.stride + right * 4]
+                        for row in range(top, bottom))
         if ring:
             crop = bytearray(crop)
-            across, down = x / 1000 * self.width - left, y / 1000 * self.height - top
+            across, down = ring[0] / 1000 * self.width - left, ring[1] / 1000 * self.height - top
             radius = max(width / 50, 6)
             for row in range(max(int(down - radius) - 2, 0), min(int(down + radius) + 3, height)):
                 for column in range(max(int(across - radius) - 2, 0), min(int(across + radius) + 3, width)):
                     if abs(((row - down) ** 2 + (column - across) ** 2) ** .5 - radius) <= max(radius / 8, 1):
                         crop[(row * width + column) * 4:(row * width + column) * 4 + 4] = self._red
             crop = bytes(crop)
-        jpeg, shares = self.framed(crop, width, height)
-        edges = (left / self.width, top / self.height, (left + width) / self.width, (top + height) / self.height)
-        return jpeg, [e * 1000 for e in edges], shares
+        return self.framed(crop, width, height)
 
 
 class Eyes:

@@ -111,6 +111,8 @@ With a speech model set up, press the microphone button or Meta+Shift+Space once
 - What your speakers play is taken out of the microphone's sound, so a video should not count as you. Someone else in the room can.
 - Voices that are clearly quieter than yours are ignored, such as people further away. The first voice after you turn the microphone on counts as you, and the app keeps learning how loud you are. It goes by loudness and cannot recognise you: somebody next to you, or as loud as you, still counts, so turn the microphone off for a conversation. If it ignores you, talk louder. You can change this in Settings under Control.
 - "Stop", "pause" and "clear the context" work at once, without the model.
+- "Continue" goes on with a task that you stopped or that ended early, with everything you had asked for. You can add something, such as "continue, but only with 8 TB".
+- If names are misheard, list them in Settings under Control. They are sent along with each recording, if the speech model on OpenRouter can use them.
 - Stopping always turns the microphone off, and it is never on when the app opens.
 
 With **Ask before every action**, your words wait in the text field until you press the button.
@@ -127,7 +129,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
   - **Ask before every action** and **Look only** do what they say.
 
   No answer within 90 seconds means no. A voice never counts as approval.
-- **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. You can change these.
+- **Limits.** A task stops to ask after 40 steps, 10 minutes or $0.50, once the action it has started is complete. Say yes or no, or press Continue. Closer looks at the screen do not count as steps, up to three in a row. You can change the limits.
 - **Log.** Every step is listed in the window with its exact time and how long after the entry above it came. It also shows when each request was sent and answered, how long each action took, and what the time of the whole task went to. It stays in memory unless you save it.
 
 ## Limits
@@ -137,6 +139,7 @@ Without the script from `start.sh`, the app keeps its normal window. To keep tha
 - A model could use a terminal, browser or settings window that is visible on the shared screen.
 - Your provider receives pictures of everything you share, what you ask, and notes about your last tasks if it worked on those too. The app names each provider before anything is sent to it for the first time.
 - With one window shared, the agent can only look, because keys and clicks could land in other windows.
+- On a very large or wide screen, the whole picture is too small to read for a model. It is told to look closer at the window it works in, and then keeps seeing that part next to the whole screen until it acts somewhere else.
 - One screen at a time, or the workspace. The microphone is only open while its button is on.
 
 ## Permissions

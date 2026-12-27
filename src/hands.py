@@ -16,6 +16,7 @@ LEFT, RIGHT = 0x110, 0x111
 STEP = .016  # seconds between pointer positions
 HOLD = .015  # seconds that a key stays down
 PRESS = .03  # seconds that a mouse button stays down
+FAR = 600  # a longer way takes no more time than this one, so that a wide screen is not slower
 NEAR = 6  # the pointer counts as being at a place within this distance
 
 
@@ -149,7 +150,7 @@ class Hands:
             raise ValueError("outside the shared screen")
         start = self.position
         away = dist(start, target)
-        steps = 1 if away <= NEAR else max(3, round(away / self.speed / STEP))
+        steps = 1 if away <= NEAR else max(3, round(min(away, FAR) / self.speed / STEP))
         self._path.append((monotonic(), start))
         for n in range(1, steps + 1):
             t = n / steps

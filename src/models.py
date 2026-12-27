@@ -371,6 +371,7 @@ class Client:
         self.clock = clock
         self.session = Soup.Session(user_agent="voice-speed")
         self.cooldown = {}
+        self.wordless = set()  # (provider ID, speech model) that refused a list of names
         self.described = {}  # provider address -> {model ID: ModelInfo}, from the last list
 
     def close(self):
@@ -506,10 +507,12 @@ class Client:
             cost = 0.0
         return Reply(text, choice.model, provider, choice, cost, delay, reasoned, backup), streaming
 
-    async def _speech(self, provider, choice, wav, accepted=None, still=lambda: True, trip=None):
+    async def _speech(self, provider, choice, wav, accepted=None, still=lambda: True, trip=None, words=()):
         body = Soup.Multipart.new("multipart/form-data")
         body.append_form_string("model", choice.model)
         body.append_form_string("response_format", "json")
+        for word in words:
+            body.append_form_string("keyterms[]", word)
         body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
         async with self._request(provider, "/audio/transcriptions", body, still=still, trip=trip) as (stream, key, *_):
             if accepted:
@@ -521,7 +524,7 @@ class Client:
         _limit(len(text.encode()), TEXT)
         return text.strip()
 
-    async def _talk(self, provider, choice, wav, still=lambda: True, trip=None):
+    async def _talk(self, provider, choice, wav, still=lambda: True, trip=None, words=()):
         """Like _speech, but says who said what. Returns (pieces, cost or None)."""
         body = Soup.Multipart.new("multipart/form-data")
         body.append_form_string("model", choice.model)
@@ -531,6 +534,8 @@ class Client:
         else:
             body.append_form_string("response_format", "verbose_json")
             body.append_form_string("diarize", "true")
+        for word in words:
+            body.append_form_string("keyterms[]", word)
         body.append_form_file("file", "voice.wav", "audio/wav", GLib.Bytes.new(wav))
         async with self._request(provider, "/audio/transcriptions", body, still=still, trip=trip) as (stream, key, *_):
             data = await _body(stream, OVERHEAD)  # every word has its times
@@ -555,13 +560,25 @@ class Client:
         return await self._try_choices(role, attempt)
 
     async def transcribe(self, wav):
-        return await self._try_choices("speech", lambda p, c, backup, still, trip:
-                                       self._speech(p, c, wav, still=still, trip=trip))
+        return await self._try_choices("speech", lambda p, c, backup, still, trip: self._with_words(
+            p, c, lambda words: self._speech(p, c, wav, still=still, trip=trip, words=words)))
 
     async def talk(self, wav):
         """Who said what in this recording: (pieces, cost or None)."""
-        return await self._try_choices("speakers", lambda p, c, backup, still, trip:
-                                       self._talk(p, c, wav, still=still, trip=trip))
+        return await self._try_choices("speakers", lambda p, c, backup, still, trip: self._with_words(
+            p, c, lambda words: self._talk(p, c, wav, still=still, trip=trip, words=words)))
+
+    async def _with_words(self, provider, choice, send):
+        """Send a recording with the user's list of names. Models that cannot use one get it without from then on."""
+        model = provider.id, choice.model
+        words = self.store.settings.known_words() if provider.openrouter and model not in self.wordless else []
+        try:
+            return await send(words)
+        except ModelError as error:
+            if not words or error.status != 400:
+                raise
+            self.wordless.add(model)
+            return await send([])
 
     def _resting(self, choice, provider):
         return self.cooldown.get((provider.id, _destination(provider).url, choice.model), -math.inf) > self.clock()

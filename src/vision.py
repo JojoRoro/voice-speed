@@ -3,17 +3,61 @@
 THUMB = (320, 180)  # grey thumbnail
 CELL = 10  # thumbnail pixels per cell, giving a 32 by 18 grid
 CELLS = (THUMB[0] // CELL) * (THUMB[1] // CELL)
+# What a model sees is always this large. Inkling aims well in this size and shape, and often misses in others: it hit 38
+# of 44 targets on a 1280x800 screen that was enlarged to it, and 12 without that. Whatever is missing becomes black.
+FRAME = 1600, 1000
 
 
 def cells(before, after):
     """Grid cells that differ between two grey thumbnails."""
-    width = THUMB[0]
-    return {(i % width // CELL, i // width // CELL)
-            for i, (a, b) in enumerate(zip(before, after)) if a - b > 20 or b - a > 20}
+    width, found = THUMB[0], set()
+    if before == after:
+        return found
+    for row in range(THUMB[1]):
+        one, two = before[row * width:(row + 1) * width], after[row * width:(row + 1) * width]
+        if one != two:  # most rows are the same, and this finds out much faster
+            found.update((i // CELL, row // CELL) for i, (a, b) in enumerate(zip(one, two)) if a - b > 20 or b - a > 20)
+    return found
+
+
+def around(size, x, y, area):
+    """Edges, from 0 to 1000, of an area around a point that stays inside the picture. Sizes in pixels."""
+    edges = []
+    for whole, place, part in zip(size, (x, y), area):
+        part = min(part, whole)
+        start = min(max(place / 1000 * whole - part / 2, 0), whole - part)
+        edges.append((start / whole * 1000, (start + part) / whole * 1000))
+    return edges[0][0], edges[1][0], edges[0][1], edges[1][1]
+
+
+def fitted(size, corners, shape, least):
+    """Edges like above for a rectangle that a model gave, a little larger and in the shape of what models see.
+
+    The corners are only roughly right, and what is beside them costs nothing in this shape.
+    """
+    left, right = sorted((corners[0], corners[2]))
+    top, bottom = sorted((corners[1], corners[3]))
+    across, down = ((far - near + 20) / 1000 * whole for near, far, whole in ((left, right, size[0]), (top, bottom, size[1])))
+    down = min(max(down, least[1]), size[1])
+    across = min(max(across, least[0], down * shape[0] / shape[1]), size[0])
+    down = min(max(down, across * shape[1] / shape[0]), size[1])
+    return around(size, (left + right) / 2, (top + bottom) / 2, (across, down))
+
+
+def inside(edges, x, y):
+    return edges[0] <= x <= edges[2] and edges[1] <= y <= edges[3]
+
+
+def outside(edges, found):
+    """Those of the cells that are not in this area."""
+    columns, rows = THUMB[0] // CELL, THUMB[1] // CELL
+    return {(x, y) for x, y in found if not inside(edges, (x + .5) / columns * 1000, (y + .5) / rows * 1000)}
 
 
 def changed(before, after, level=24):
     """Share of pixels that differ between two 4-byte-per-pixel patches, by the green channel."""
+    if before and before == after:
+        return 0.0
     a, b = before[1::4], after[1::4]
     if not a or len(a) != len(b):
         return 1.0

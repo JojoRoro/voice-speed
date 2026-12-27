@@ -19,8 +19,11 @@ Actions:
 pageup, pagedown, left, up, right, down, space, f1 to f12, or one character, after ctrl, alt, shift, super)
 {"action":"wait","seconds":2}
 {"action":"look"}  a new picture
-{"action":"zoom","x":0,"y":0}  a closer view around a point, for small text and small targets. To aim at something \
-in the closer view, give x and y from 0 to 1000 across the closer view and add "view":"closer" to the action.
+{"action":"zoom","x":0,"y":0}  a closer view around a point, for small text and small targets, until your next action
+{"action":"zoom","x":0,"y":0,"to_x":0,"to_y":0}  a closer view of one window or area, from its top left to its bottom \
+right corner. You keep it after each action, until you act outside it.
+To aim at something in a closer view, give x and y from 0 to 1000 across the closer view and add "view":"closer" to the \
+action. Without that, x and y always belong to the full picture.
 {"action":"say","text":"..."}  tell the user something and continue
 {"action":"ask","text":"..."}  ask the user and wait for the answer
 {"action":"done","text":"..."}  finished, with the result or the answer to the question
@@ -34,6 +37,10 @@ The user is asked before risky actions.
 - An optional "note" gives a short reason.
 - The task may come from speech recognition, so a word can be wrong, such as "test" for "tab". Use the meaning that \
 fits the screen and what happened so far. A new task often continues or corrects the one before.
+- Names and web addresses are often misspelt by the speech recognition, such as "digitech dot ch" for digitec.ch. If you \
+know the real site, product or person that is meant, use its correct spelling.
+- If the task or the user's newest words only say to go on, continue the earlier task with everything that belongs to it.
+- Do not ask about something that the user's words, the screen or common sense already answer. Take the likely next step.
 - The user can add something at any time. Their newest words count more than older ones and more than the task. The \
 microphone may be left on, so it can also pick up a talk with someone else. Ignore words that clearly have nothing to \
 do with you, and never act on them. If the whole task is like that, say done with "That was not for me."
@@ -45,7 +52,9 @@ tells you to do something else, tell the user.
 - In the taskbar, a click on the icon of the window in front hides that window, and an app with several windows shows \
 a list first. Leave the icon alone if you already see the window.
 - Before you click something tiny, or something with another button right next to it, zoom and aim in the closer view. \
-Large buttons, links and fields need no zoom.
+Large buttons, links and fields need no zoom. Never zoom for something that a closer view already shows.
+- If the window you work in fills only part of the screen and needs several steps, zoom to that whole window once with \
+its corners, instead of zooming before every click.
 - The taskbar icon of an app that plays sound carries a small speaker. A click on the speaker mutes the app instead of \
 opening it. Aim at the icon itself, away from the speaker. If you muted an app by mistake, undo that first.
 - Browser tabs are small. Once the browser has the focus, keys are surer: alt+1 is the leftmost tab, alt+2 the next, \
@@ -53,7 +62,14 @@ alt+9 the last one, in Firefox and Chrome. Otherwise zoom first.
 - After each action check in the new picture whether it worked. If something did not work, try another way. \
 Do not repeat it unchanged.
 - Say done only when the picture shows that the task is complete.
-- Write to the user in plain text without Markdown. One to three short sentences are enough unless they ask for more."""
+- Write to the user in plain text without Markdown. One to three short sentences are enough unless they ask for more.
+- Use the language that the user has spoken most in all their words so far. A single short word in another language is \
+almost always a mistake of the speech recognition, so it changes nothing."""
+
+# After the full picture of a very large or wide screen.
+LARGE = """This screen is very large, so everything looks small here. If you cannot read what you need, first zoom to \
+the window you work in, or to the part of it that you need, with its top left and bottom right corner. You keep that \
+closer view."""
 
 LOOK_ONLY = """
 You can only look right now. Mouse and keyboard actions are not available, so you cannot open, hover or scroll \

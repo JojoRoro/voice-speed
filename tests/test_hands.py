@@ -57,8 +57,11 @@ class HandsTests(unittest.TestCase):
         fast = Hands(self.send, (6000, 500), 5000, 1, sleep=sleep)
         fast.position = 0, 0
         self.run_(fast.travel((5000, 0)))
-        self.assertAlmostEqual(sum(pauses), 1, delta=.02)
+        self.assertAlmostEqual(sum(pauses), .12, delta=.02)
         self.assertEqual(self.sent[-1], ("PointerMotionAbsolute", 5000, 0))
+        pauses.clear()
+        self.run_(fast.travel((4500, 0)))  # shorter ways keep the speed that the user chose
+        self.assertAlmostEqual(sum(pauses), .1, delta=.02)
         pauses.clear()
         self.run_(fast.type("abc"))
         self.assertAlmostEqual(sum(pauses), .006)

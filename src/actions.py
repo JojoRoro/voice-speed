@@ -20,7 +20,7 @@ FIELDS = {
     "key": ({"keys"}, set()),
     "wait": ({"seconds"}, set()),
     "look": (set(), set()),
-    "zoom": (POINT, {"view"}),
+    "zoom": (POINT, {"to_x", "to_y", "view"}),
     "say": ({"text"}, set()),
     "ask": ({"text"}, set()),
     "done": ({"text"}, set()),
@@ -150,6 +150,8 @@ def parse(text):
         raise Rejected("Unexpected field: " + ", ".join(sorted(map(str, raw.keys() - required - optional)))[:80])
     if ("x" in raw) != ("y" in raw):
         raise Rejected("x and y belong together.")
+    if ("to_x" in raw) != ("to_y" in raw):
+        raise Rejected("to_x and to_y belong together.")
     if raw.get("replace") and "x" not in raw:
         raise Rejected("replace needs the x and y of the field.")
     if kind in ("click", "double_click", "right_click", "type") and raw.get("x") == raw.get("y") == 0:
@@ -299,6 +301,8 @@ def describe(action):
         case "look":
             return "Look again"
         case "zoom":
+            if a.to_x is not None:
+                return f"Look closer at the area {place((a.x + a.to_x) / 2, (a.y + a.to_y) / 2)} and stay there"
             return f"Look closer {at}"
         case "say":
             return a.text

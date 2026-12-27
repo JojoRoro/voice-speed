@@ -1523,6 +1523,13 @@ class SettingsDialog(Adw.PreferencesDialog):
         )
         self._voices_row.connect("notify::selected", self._on_voices_changed)
         voice_group.add(self._voices_row)
+        self._names_row = Adw.EntryRow(title="Names to recognise, such as digitec, Galaxus", text=self.store.settings.names,
+                                       show_apply_button=True, use_markup=False)
+        self._names_row.set_tooltip_text("Names and words that are often misheard, with commas between them. They are sent "
+                                         "with each recording to speech models on OpenRouter that can use them. Some charge "
+                                         "a little more for that.")
+        self._names_row.connect("apply", self._on_names)
+        voice_group.add(self._names_row)
         page.add(voice_group)
 
         # Pointer and typing speed
@@ -1722,6 +1729,10 @@ class SettingsDialog(Adw.PreferencesDialog):
             step=0.5, page_step=5, digits=2))
         page.add(limits)
         return page
+
+    def _on_names(self, row):
+        self.store.settings.names = " ".join(row.get_text().split())
+        self._commit()
 
     def _on_called(self, row):
         self.store.settings.called = " ".join(row.get_text().split())[:40] or "Computer"

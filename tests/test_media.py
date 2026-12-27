@@ -60,8 +60,8 @@ class PictureTests(unittest.TestCase):
         large = picture(width=3000, height=1500)
         self.assertEqual(size(large.jpeg()), (1600, 800))
         self.assertEqual(size(picture(width=640, height=480).jpeg()), (640, 480))
-        jpeg, edges, shares = large.closer(1000, 0)
-        self.assertEqual((size(jpeg), edges, shares), ((1600, 1000), [750, 0, 1000, 250], (1, .8)))
+        jpeg, shares = large.closer((750, 0, 1000, 250))
+        self.assertEqual((size(jpeg), shares), ((1600, 1000), (1, .8)))
 
     def pixels(self, jpeg, form="GRAY8"):
         with tempfile.NamedTemporaryFile(suffix=".jpg") as file:
@@ -77,8 +77,8 @@ class PictureTests(unittest.TestCase):
     def test_a_ring_shows_where_a_click_landed(self):
         for form in ("BGRx", "RGBx"):
             large = picture("white", 1600, 1000, form)
-            for ring in (False, True):
-                data = self.pixels(large.closer(500, 500, ring)[0], "RGBx")
+            for ring in (None, (500, 500)):
+                data = self.pixels(large.closer((375, 375, 625, 625), ring)[0], "RGBx")
 
                 def colour(x, y):
                     return tuple(value > 128 for value in data[(y * 1600 + x) * 4:(y * 1600 + x) * 4 + 3])

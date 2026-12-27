@@ -240,15 +240,21 @@ class WindowTests(WindowCase):
         self.assertFalse(self.window.recorder.live)
         self.assertFalse(self.window.mic.get_active())
 
-    def open(self, scope, error=None):
+    def open(self, scope, error=None, words="Do something", cut=False):
         """Start a task whose session is open already and whose agent fails or succeeds."""
         closed = []
 
         class FailingAgent:
             def __init__(_self, *arguments, **_):
-                _self.watch = Watch(monotonic)
+                _self.watch, _self.goal, _self.cut, _self.first = Watch(monotonic), arguments[0], cut, len(arguments[-1])
                 _self.notes = [*arguments[-1], "Click “Menu”: Done."]
-                self.earlier = arguments[-1]
+                self.earlier, self.followed = arguments[-1], None
+
+            def wishes(_self):
+                return [f"Task: {_self.goal}", *(["The user adds: Only 8 TB"] if cut else [])]
+
+            def follow(_self, other, words):
+                _self.goal, self.followed = other.goal, words
 
             async def run(_self):
                 self.assertEqual(self.window.bar.get_visible(), self.window.floating)
@@ -262,7 +268,7 @@ class WindowTests(WindowCase):
             self.window.hands = SimpleNamespace(stop=lambda: closed.append("hands"), busy=False, interrupt=lambda _: None)
             self.window.eyes = SimpleNamespace(stop=lambda: closed.append("eyes"))
             self.window.scope = scope
-            self.window.submit("Do something")
+            self.window.submit(words)
             await asyncio.wait({self.window.task})
         with patch.object(main, "Agent", FailingAgent):
             self.run_(job())
@@ -478,6 +484,51 @@ class WindowTests(WindowCase):
         self.run_(job(None))  # cancelled there, so nothing starts by itself
         self.assertEqual((window.task, window.entry.get_text()), (None, "and close it"))
 
+    def test_continue_means_the_unfinished_task(self):
+        """A speech model once wrote “Continuó” after a limit, and a new task about nothing opened a new tab."""
+        self.open("screen", cut=True)
+        self.assertEqual(self.window.unfinished.goal, "Do something")
+        self.open("screen", words="Open Spotify", cut=True)  # something else, which also knows what was not finished
+        self.assertEqual((self.followed, self.earlier), (None, [
+            "Earlier task: Do something", "The user adds: Only 8 TB", "It ended early, before it was complete.",
+            "Its last steps: Click “Menu”: Done."]))
+        self.open("screen", words="Continuó.")
+        self.assertEqual((self.followed, self.window.unfinished), ("Continuó.", None))
+        self.assertEqual([note for note in self.window._earlier() if "task" in note], ["Earlier task: Do something", "Earlier task: Open Spotify"])
+        self.open("screen", words="Continue")  # nothing is unfinished
+        self.assertIsNone(self.followed)
+        self.open("screen", main.ModelError("No."))
+        self.window.clear()
+        self.assertIsNone(self.window.unfinished)
+        self.open("screen", main.ModelError("No."))
+        self.settings.roles["judge"] = [Choice("cloud", "judge")]  # it never took part in that task
+        self.open("screen", words="Continue")
+        self.assertIsNone(self.followed)
+
+    def test_a_limit_can_be_answered_by_voice(self):
+        window, told = self.window, []
+
+        async def answer(*texts):
+            window.agent, window.task = SimpleNamespace(tell=told.append, notes=[]), asyncio.current_task()
+            question = asyncio.ensure_future(window.more("40 steps"))
+            for text in texts:
+                await asyncio.sleep(0)
+                self.assertFalse(question.done())
+                self.assertTrue(window.submit(text))
+            result = await question
+            window.agent = window.task = None
+            return result
+        for texts, goes_on, told_now in ((["Continue."], True, []), (["Yes"], True, []), ([""], True, []), (["No."], False, []),
+                                         (["Wait", "Go on please"], True, []), (["Also only 8 TB"], True, ["Also only 8 TB"])):
+            told.clear()
+            self.assertEqual((self.run_(answer(*texts)), told), (goes_on, told_now), texts)
+        self.assertEqual(self.questions, [])
+        window.meeting = SimpleNamespace(people=SimpleNamespace(known=[]))
+        with patch.object(window, "state"):
+            self.assertTrue(self.run_(window.more("40 steps")))
+        window.meeting = None
+        self.assertEqual(self.questions, ["Limit reached"])
+
     def test_clear(self):
         window = self.window
         window.refresh()
@@ -521,10 +572,13 @@ class WindowTests(WindowCase):
         window, ended = self.window, []
 
         class EndlessAgent:
-            notes = []
+            notes, first, cut = [], 0, False
 
             def __init__(self, *_, **_more):
                 pass
+
+            def wishes(self):
+                return ["Task: Do something"]
 
             async def run(self):
                 try:

@@ -1,7 +1,7 @@
 import types
 import unittest
 
-from vision import THUMB, Loops, cells, changed, replaced
+from vision import FRAME, THUMB, Loops, around, cells, changed, fitted, outside, replaced
 
 BLANK = bytes(THUMB[0] * THUMB[1])
 
@@ -31,6 +31,18 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(changed(dark, light[:200]), 1)  # different sizes cannot be compared
         self.assertEqual(changed(dark, light[:100] + dark[100:]), .25)
 
+
+    def test_areas(self):
+        self.assertEqual(around((2000, 1000), 500, 500, (500, 500)), (375, 250, 625, 750))
+        self.assertEqual(around((2000, 1000), 0, 1000, (500, 500)), (0, 500, 250, 1000))
+        self.assertEqual(around((2000, 1000), 10, 10, (5000, 500)), (0, 0, 1000, 500))
+        # A third of a very wide screen, also with its corners the other way round.
+        for corners in ((340, 0, 660, 1000), (660, 1000, 340, 0)):
+            self.assertEqual(fitted((5120, 1440), corners, FRAME, (640, 400)), (275, 0, 725, 1000))
+        left, top, right, bottom = fitted((5120, 1440), (100, 100, 110, 110), FRAME, (640, 400))
+        self.assertAlmostEqual((right - left) * 5.12, 640)
+        self.assertAlmostEqual((bottom - top) * 1.44, 400)
+        self.assertEqual(outside((250, 0, 750, 1000), {(0, 0), (16, 9), (31, 17)}), {(0, 0), (31, 17)})
 
     def test_replaced(self):
         def button(face, letters, seed, noise=0):
